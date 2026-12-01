@@ -1,0 +1,2158 @@
+diff --git a/examples/disagg_prefill/disagg_proxy_server.py b/examples/disagg_prefill/disagg_proxy_server.py
+index 887f9e6..a8073ce 100644
+--- a/examples/disagg_prefill/disagg_proxy_server.py
++++ b/examples/disagg_prefill/disagg_proxy_server.py
+@@ -598,7 +598,7 @@ async def handle_chat_completions(request: Request):
+                                 + "\n\n"
+                             ).encode()
+                             yield converted_chunk
+-                    except (json.JSONDecodeError, KeyError):
++                    except (json.JSONDecodeError, KeyError, IndexError):
+                         yield chunk
+                 else:
+                     yield chunk
+diff --git a/lmcache/integration/vllm/vllm_v1_adapter.py b/lmcache/integration/vllm/vllm_v1_adapter.py
+index 074bdf5..3f6a51d 100644
+--- a/lmcache/integration/vllm/vllm_v1_adapter.py
++++ b/lmcache/integration/vllm/vllm_v1_adapter.py
+@@ -1,9 +1,10 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # Standard
++import time
+ from collections.abc import Iterable
+ from dataclasses import dataclass, field
+ from types import SimpleNamespace
+-from typing import TYPE_CHECKING, Any, Generator, Optional, Union
++from typing import TYPE_CHECKING, Any, Generator, List, Optional, Union
+ import os
+ 
+ # Third Party
+@@ -53,7 +54,9 @@ from lmcache.integration.vllm.utils import (
+     lmcache_get_or_create_config,
+     mla_enabled,
+ )
+-from lmcache.logging import init_logger
++from vllm.logger import init_logger
++from dsched.trace.perfetto_collector import (
++    is_perfetto_enabled, record_kv_save_start, record_kv_save_end)
+ from lmcache.observability import LMCStatsMonitor, PrometheusLogger
+ from lmcache.utils import CacheStoreEvent, _lmcache_nvtx_annotate
+ from lmcache.v1.cache_engine import LMCacheEngine, LMCacheEngineBuilder
+@@ -84,7 +87,7 @@ if TYPE_CHECKING:
+     from vllm.v1.core.sched.output import NewRequestData
+     from vllm.v1.request import Request
+ 
+-logger = init_logger(__name__)
++logger = init_logger("vllm.lmcache.adapter")
+ 
+ 
+ @dataclass
+@@ -95,6 +98,8 @@ class LoadSpec:
+     lmcache_cached_tokens: int
+     # Whether the scheduler allow us to load the tokens
+     can_load: bool
++    # Full prompt token IDs (needed for retrieve when using chunked prefill)
++    prompt_token_ids: Optional[List[int]] = None
+ 
+ 
+ @dataclass
+@@ -279,7 +284,37 @@ class RequestTracker:
+             self.token_ids = all_token_ids[:num_tokens_needed]
+         else:
+             self.allocated_block_ids.extend(new_block_ids)
+-            self.token_ids.extend(new_token_ids)
++            # FIX: When lmcache_cached_tokens > current token_ids length,
++            # we need to rebuild token_ids from all_token_ids to ensure
++            # retrieve() has correct tokens for chunk hash computation.
++            #
++            # This happens when DSCHED advances num_computed_tokens to include
++            # loaded tokens (e.g., 2304) but the tracker only has tokens up to
++            # the last scheduled position (e.g., 1792). The new_token_ids then
++            # start from position 2304, creating a gap at positions 1792-2303.
++            # Without this fix, extend() would place tokens from pos 2304+ at
++            # pos 1792, causing chunk hash mismatches during retrieve.
++            #
++            # NOTE: The condition checks len(self.token_ids) (not + new_token_ids)
++            # because new_token_ids may start from a higher position than
++            # len(self.token_ids), so their count can't fill the gap.
++            if (lmcache_cached_tokens > 0 and
++                all_token_ids is not None and
++                lmcache_cached_tokens > len(self.token_ids)):
++                num_tokens_needed = max(
++                    len(self.token_ids) + len(new_token_ids),
++                    lmcache_cached_tokens + len(new_token_ids),
++                )
++                self.token_ids = all_token_ids[:num_tokens_needed]
++            else:
++                self.token_ids.extend(new_token_ids)
++
++            # FIX: Update num_saved_tokens when lmcache_cached_tokens increases.
++            # This happens in bidirectional loading when IO completes
++            # after initial scheduling. The loaded chunks (from SSD) should be
++            # treated as "already saved" to avoid re-saving them.
++            if lmcache_cached_tokens > self.num_saved_tokens:
++                self.num_saved_tokens = lmcache_cached_tokens
+ 
+         # When a request is scheduled again, and the number of new tokens
+         # is 1 (excluding chunked prefill), the request is in decode phase.
+@@ -308,6 +343,8 @@ class ReqMeta:
+     disagg_spec: Optional[DisaggSpec] = None
+     # the configs of the request
+     request_configs: Optional[dict] = None
++    # Full prompt token IDs for retrieve (used in chunked prefill with bidirectional loading)
++    full_prompt_token_ids: Optional[List[int]] = None
+ 
+     @staticmethod
+     def from_request_tracker(
+@@ -317,6 +354,8 @@ class ReqMeta:
+         load_spec: Optional[LoadSpec] = None,
+         discard_partial_chunks: bool = True,
+         save_decode_cache: bool = False,
++        full_prompt_token_ids: Optional[List[int]] = None,
++        is_recompute: bool = False,
+     ) -> Optional["ReqMeta"]:
+         """Create the request metadata from a request tracker.
+ 
+@@ -327,6 +366,9 @@ class ReqMeta:
+             load_spec (Optional[LoadSpec]): the load spec for KV cache loading.
+             discard_partial_chunks (bool): whether to discard partial chunks.
+             save_decode_cache (bool): whether to save the cache in decode phase.
++            is_recompute (bool): whether the current batch is a recompute batch.
++                This is a temporary skip_save condition (only for current batch),
++                unlike tracker.skip_save which is permanent.
+ 
+         Returns:
+             the request metadata if we need to perform load/save
+@@ -353,13 +395,35 @@ class ReqMeta:
+         # Check if request_configs has lmcache.skip_save set to True
+         request_skip = (tracker.request_configs or {}).get("lmcache.skip_save", False)
+ 
++        # skip_save conditions:
++        # - tracker.skip_save: permanent skip (force_skip_save or priority > limit)
++        # - is_recompute: temporary skip (only for current batch when recomputing)
++        # - chunk boundary not reached
++        # - decode phase without save_decode_cache
++        # - request-level skip config
+         skip_save = tracker.disagg_spec is None and (
+             tracker.skip_save
++            or is_recompute
+             or (tracker.num_saved_tokens > 0 and input_token_len < chunk_boundary)
+             or (tracker.is_decode_phase and not save_decode_cache)
+             or request_skip
+         )
+ 
++        logger.debug(
++            "[KV_SAVE_DECISION] req=%s skip_save=%s "
++            "reasons: permanent=%s is_recompute=%s "
++            "boundary=%s decode=%s req_skip=%s "
++            "| num_saved=%d input_len=%d chunk_boundary=%d "
++            "load_spec=%s",
++            tracker.req_id, skip_save,
++            tracker.skip_save, is_recompute,
++            (tracker.num_saved_tokens > 0 and input_token_len < chunk_boundary),
++            (tracker.is_decode_phase and not save_decode_cache),
++            request_skip,
++            tracker.num_saved_tokens, input_token_len, chunk_boundary,
++            load_spec is not None,
++        )
++
+         if skip_save and load_spec is None:
+             return None
+ 
+@@ -376,8 +440,10 @@ class ReqMeta:
+         else:
+             num_tokens_to_save = input_token_len
+ 
+-        # If we need to save, update the number of saved tokens
+-        if not skip_save:
++        # If we need to save, update the number of saved tokens.
++        # Also update for recompute: the chunks already exist in SSD,
++        # so treat them as "saved" to avoid re-saving in subsequent prefills.
++        if not skip_save or is_recompute:
+             tracker.num_saved_tokens = num_tokens_to_save
+         save_spec = SaveSpec(skip_leading_tokens, not skip_save)
+ 
+@@ -443,6 +509,7 @@ class ReqMeta:
+             load_spec=load_spec,
+             disagg_spec=tracker.disagg_spec,
+             request_configs=tracker.request_configs,
++            full_prompt_token_ids=full_prompt_token_ids,
+         )
+ 
+ 
+@@ -784,6 +851,9 @@ class LMCacheConnectorV1Impl:
+ 
+         self.kv_cache_manager: Optional[KVCacheManager] = None
+ 
++        # request_id -> full_token_ids for retrieve (separate from load_specs to avoid overwriting)
++        self._prompt_token_ids_cache: dict[str, List[int]] = {}
++
+         # request_id -> full_token_ids
+         self._request_trackers: dict[str, RequestTracker] = {}
+ 
+@@ -1023,12 +1093,53 @@ class LMCacheConnectorV1Impl:
+             if request.load_spec is None:
+                 continue
+ 
+-            tokens = request.token_ids
+-            # TODO: have a pre-allocated buffer to hold the slot_mappings
+-            slot_mapping = request.slot_mapping.to(self.device)
+-            assert len(tokens) == len(slot_mapping)
++            lmcache_cached_tokens = request.load_spec.lmcache_cached_tokens
++            current_tokens = request.token_ids
++            current_slot_mapping = request.slot_mapping.to(self.device)
++            assert len(current_tokens) == len(current_slot_mapping)
++
++            # FIX for bidirectional_simple: When using chunked prefill with bidirectional loading,
++            # the current step's tokens may be shorter than lmcache_cached_tokens.
++            # We need the full prefix tokens for retrieve to compute correct chunk hashes.
++            vllm_cached = request.load_spec.vllm_cached_tokens
++
++            if (request.full_prompt_token_ids is not None and
++                len(current_tokens) < lmcache_cached_tokens):
++                # Use full prompt tokens for correct chunk hash computation
++                # We have real slots for positions [vllm_cached, vllm_cached + len(current_tokens))
++                # Beyond that, we use dummy slots and mask those positions
++
++                # Use ALL full prompt tokens for correct chunk hash computation
++                tokens = request.full_prompt_token_ids
++
++                # Build slot_mapping to match tokens length:
++                # - Positions 0 to vllm_cached-1: padding (masked, won't be used)
++                # - Positions vllm_cached to vllm_cached+len(current)-1: real slots
++                # - Positions beyond: padding (will be masked in token_mask)
++                prefix_padding = torch.zeros(vllm_cached, dtype=current_slot_mapping.dtype, device=self.device)
++                suffix_padding_size = max(0, len(tokens) - vllm_cached - len(current_slot_mapping))
++                suffix_padding = torch.zeros(suffix_padding_size, dtype=current_slot_mapping.dtype, device=self.device)
++                slot_mapping = torch.cat([prefix_padding, current_slot_mapping, suffix_padding])
++
++                # We'll only load chunks we have real slots for
++                # Mark positions beyond our real slots as unavailable
++                max_loadable_tokens = vllm_cached + len(current_tokens)
++
++                logger.debug(
++                    "[LOAD-FIX] request %s: using full prompt_token_ids "
++                    "(%d tokens), max_loadable=%d, "
++                    "slot_mapping=%d (prefix_pad=%d + current=%d + suffix_pad=%d)",
++                    request.req_id[:16], len(tokens), max_loadable_tokens,
++                    len(slot_mapping), vllm_cached, len(current_slot_mapping), suffix_padding_size
++                )
++            else:
++                tokens = current_tokens
++                slot_mapping = current_slot_mapping
++                max_loadable_tokens = len(tokens)  # All tokens loadable in normal case
+ 
+-            token_mask = torch.ones(len(tokens), dtype=torch.bool)
++            # Create token_mask with correct size for retrieve
++            # Use lmcache_cached_tokens size to ensure mask covers all positions we want to retrieve
++            token_mask = torch.ones(max(len(tokens), lmcache_cached_tokens), dtype=torch.bool)
+             masked_token_count = (
+                 request.load_spec.vllm_cached_tokens
+                 // self._lmcache_chunk_size
+@@ -1036,7 +1147,32 @@ class LMCacheConnectorV1Impl:
+             )
+             token_mask[:masked_token_count] = False
+ 
+-            lmcache_cached_tokens = request.load_spec.lmcache_cached_tokens
++            # Also mask positions beyond what we have real slots for
++            # In bidirectional loading, we may have tokens for correct hash computation
++            # but no slots to actually load those chunks
++            if max_loadable_tokens < lmcache_cached_tokens:
++                # Align to chunk boundary - can only load complete chunks
++                max_loadable_aligned = (max_loadable_tokens // self._lmcache_chunk_size) * self._lmcache_chunk_size
++                token_mask[max_loadable_aligned:] = False
++                logger.debug(
++                    "[LOAD-FIX] Masked positions [%d:] (max_loadable=%d, aligned=%d, lmcache_cached=%d)",
++                    max_loadable_aligned, max_loadable_tokens, max_loadable_aligned, lmcache_cached_tokens
++                )
++
++            num_chunks_to_load = (
++                lmcache_cached_tokens - masked_token_count
++            ) // self._lmcache_chunk_size
++            logger.debug(
++                "[LOAD_SPEC] request %s: "
++                "total_tokens=%d, lmcache_cached=%d, "
++                "vllm_cached=%d, chunks_to_load=%d, use_layerwise=%s",
++                request.req_id,
++                len(tokens),
++                lmcache_cached_tokens,
++                request.load_spec.vllm_cached_tokens,
++                num_chunks_to_load,
++                self.use_layerwise,
++            )
+             if self.use_layerwise:
+                 if idx == last_idx:
+                     sync = True
+@@ -1058,6 +1194,7 @@ class LMCacheConnectorV1Impl:
+                         kvcaches=kvcaches,
+                         slot_mapping=slot_mapping[:lmcache_cached_tokens],
+                         sync=sync,
++                        request_configs=request.request_configs,
+                     )
+                     # NOTE: retrieve for two layers at the first layer
+                     next(layerwise_retriever)
+@@ -1091,9 +1228,6 @@ class LMCacheConnectorV1Impl:
+                         num_retrieved_tokens,
+                         num_expected_tokens,
+                     )
+-                    """
+-                    Report failed block IDs in case of partial failure.
+-                    """
+                     missing_blocks = self.record_failed_blocks(
+                         request.req_id,
+                         token_mask[:lmcache_cached_tokens],
+@@ -1107,6 +1241,7 @@ class LMCacheConnectorV1Impl:
+             )
+             self._stats_monitor.update_interval_prompt_tokens(len(tokens))
+ 
++
+     def record_failed_blocks(
+         self,
+         request_id: str,
+@@ -1319,13 +1454,39 @@ class LMCacheConnectorV1Impl:
+             # Don't do save if the role is kv_consumer
+             return
+ 
++        def _lookup_unpin_saved_prefix(request: ReqMeta) -> None:
++            assert self.lmcache_engine is not None
++            save_spec = request.save_spec
++            num_tokens = len(request.token_ids)
++            saved_tokens = save_spec.skip_leading_tokens if save_spec else 0
++            saved_tokens = max(0, min(saved_tokens, num_tokens))
++            aligned_saved_tokens = (
++                saved_tokens
++                // self._lmcache_chunk_size
++                * self._lmcache_chunk_size
++            )
++            upto_chunk_idx = (
++                aligned_saved_tokens // self._lmcache_chunk_size
++            ) - 1
++            # [BUG10-DEBUG]
++            logger.info(
++                "[BUG10] _lookup_unpin_saved_prefix req=%s "
++                "saved_tokens=%d aligned=%d upto_chunk_idx=%d",
++                request.req_id, saved_tokens,
++                aligned_saved_tokens, upto_chunk_idx,
++            )
++            self.lmcache_engine.lookup_unpin_prefix(
++                request.req_id,
++                upto_chunk_idx=upto_chunk_idx,
++            )
++
+         if self.use_layerwise:
+             for layerwise_storer in self.layerwise_storers:
+                 next(layerwise_storer)
+ 
+             # unpin the kv caches according to req_id
+             for request in connector_metadata.requests:
+-                self.lmcache_engine.lookup_unpin(request.req_id)
++                _lookup_unpin_saved_prefix(request)
+             return
+ 
+         assert len(self.kv_caches) > 0
+@@ -1334,20 +1495,37 @@ class LMCacheConnectorV1Impl:
+         assert self.lmcache_engine is not None
+ 
+         for request in connector_metadata.requests:
+-            # unpin the kv caches according to req_id
+-            self.lmcache_engine.lookup_unpin(request.req_id)
+-
+             save_spec = request.save_spec
+-            if (
+-                save_spec is None or not save_spec.can_save
+-            ) and self.kv_role != "kv_producer":
+-                continue
++            # unpin the kv caches according to req_id
++            _lookup_unpin_saved_prefix(request)
++            # Skip requests that don't need to be saved
++            # This includes recompute tasks (save_spec is None or can_save=False)
++            if save_spec is None or not save_spec.can_save:
++                logger.debug(
++                    "[KV_SAVE] SKIP req=%s can_save=%s "
++                    "num_tokens=%d token_range=[0,%d) "
++                    "skip_leading=%d save_spec=%s",
++                    request.req_id,
++                    save_spec.can_save if save_spec else None,
++                    len(request.token_ids),
++                    len(request.token_ids),
++                    save_spec.skip_leading_tokens if save_spec else 0,
++                    save_spec,
++                )
++                if self.kv_role != "kv_producer":
++                    continue
++                # For kv_producer, also skip if save_spec is invalid
++                if save_spec is None:
++                    continue
+ 
+             token_ids = request.token_ids
+ 
+             slot_mapping = request.slot_mapping
+             assert isinstance(slot_mapping, torch.Tensor)
+-            assert len(slot_mapping) == len(token_ids)
++            assert len(slot_mapping) == len(token_ids), (
++                f"slot_mapping length {len(slot_mapping)} != token_ids length "
++                f"{len(token_ids)} for request {request.req_id}"
++            )
+ 
+             # TODO: have a pre-allocated buffer to hold the slot_mappings
+             slot_mapping = slot_mapping.to(self.device)
+@@ -1371,15 +1549,6 @@ class LMCacheConnectorV1Impl:
+             store_mask = torch.ones(len(token_ids), dtype=torch.bool)
+             store_mask[:skip_leading_tokens] = False
+ 
+-            logger.info(
+-                "Storing KV cache for %d out of %d tokens "
+-                "(skip_leading_tokens=%d) for request %s",
+-                len(token_ids) - skip_leading_tokens,
+-                len(token_ids),
+-                skip_leading_tokens,
+-                request.req_id,
+-            )
+-
+             is_last_prefill = request.is_last_prefill
+             if is_last_prefill:
+                 if request.disagg_spec:
+@@ -1394,6 +1563,28 @@ class LMCacheConnectorV1Impl:
+                     store_mask = store_mask[:aligned_token_len]
+                     slot_mapping = slot_mapping[:aligned_token_len]
+ 
++            _num_save_tokens = len(token_ids) - skip_leading_tokens
++            logger.info(
++                "[KV_SAVE] STORE req=%s "
++                "saving %d tokens, token_range=[%d,%d), "
++                "total_tokens=%d, skip_leading=%d, "
++                "is_last_prefill=%s",
++                request.req_id,
++                _num_save_tokens,
++                skip_leading_tokens,
++                len(token_ids),
++                len(token_ids),
++                skip_leading_tokens,
++                is_last_prefill,
++            )
++            _perfetto = is_perfetto_enabled()
++            if _perfetto:
++                record_kv_save_start(
++                    req_id=request.req_id,
++                    num_tokens=_num_save_tokens,
++                    token_start=skip_leading_tokens,
++                    token_end=len(token_ids),
++                )
+             self.lmcache_engine.store(
+                 token_ids,
+                 mask=store_mask,
+@@ -1404,6 +1595,13 @@ class LMCacheConnectorV1Impl:
+                 request_configs=request.request_configs,
+                 req_id=request.req_id,
+             )
++            if _perfetto:
++                record_kv_save_end(
++                    req_id=request.req_id,
++                    num_tokens=_num_save_tokens,
++                    token_start=skip_leading_tokens,
++                    token_end=len(token_ids),
++                )
+ 
+             # Update skip_leading_tokens only on last rank to ensure
+             # each PP stage stores its own KV cache
+@@ -1589,6 +1787,18 @@ class LMCacheConnectorV1Impl:
+             )
+             return None
+ 
++        # Cap num_external_hit_tokens at request.num_tokens to prevent overflow.
++        # This can happen when cached KV from a longer request matches current
++        # request's prefix (content-addressable caching returns all matching chunks).
++        if num_external_hit_tokens > request.num_tokens:
++            logger.warning(
++                "Reqid: %s, LMCache hit tokens (%d) exceeds request tokens (%d), capping.",
++                req_id,
++                num_external_hit_tokens,
++                request.num_tokens,
++            )
++            num_external_hit_tokens = request.num_tokens
++
+         # When prompt length is divisible by the block size and all
+         # blocks are cached, we need to recompute the last token.
+         # This will be removed in the future if vLLM's scheduler provides
+@@ -1607,10 +1817,18 @@ class LMCacheConnectorV1Impl:
+             need_to_allocate,
+         )
+ 
++        # Store full prompt tokens for retrieve (needed in chunked prefill with bidirectional loading)
++        # When using bidirectional_simple policy, retrieve() may be called with only partial tokens
++        # scheduled for the current step, but it needs the full prefix tokens to compute chunk hashes.
++        # Store separately from LoadSpec to avoid overwriting by engine/core.py RECOMPUTE path.
++        prompt_token_ids = list(request.all_token_ids)[:num_external_hit_tokens]
++        self._prompt_token_ids_cache[req_id] = prompt_token_ids
++
+         self.load_specs[req_id] = LoadSpec(
+             vllm_cached_tokens=num_computed_tokens,
+             lmcache_cached_tokens=num_external_hit_tokens,
+             can_load=False,
++            prompt_token_ids=prompt_token_ids,
+         )
+ 
+         if need_to_allocate <= 0:
+@@ -1665,34 +1883,55 @@ class LMCacheConnectorV1Impl:
+ 
+         if num_external_tokens == 0:
+             # No need to load anything
++            logger.debug(
++                f"[BUG7-FIX] req={request.request_id} "
++                f"num_external_tokens=0, setting can_load=False "
++                f"(lmcache={self.load_specs[request.request_id].lmcache_cached_tokens} "
++                f"vllm={self.load_specs[request.request_id].vllm_cached_tokens})"
++            )
+             self.load_specs[request.request_id].can_load = False
+             return
+ 
+-        recalc_last = (
+-            1
+-            if (
+-                self.load_specs[request.request_id].lmcache_cached_tokens
+-                == request.num_tokens
+-            )
+-            else 0
++        # num_external_tokens represents the number of tokens to load from
++        # external storage (SSD/remote cache), which is always
++        # lmcache_cached_tokens - vllm_cached_tokens.
++        # The recalc_last logic (forcing last token logit recalculation for
++        # full cache hits) is a COMPUTE concern, not a LOADING concern,
++        # and should be handled in the forward pass, not here.
++        expected_external_tokens = (
++            self.load_specs[request.request_id].lmcache_cached_tokens
++            - self.load_specs[request.request_id].vllm_cached_tokens
++        )
++        is_full_hit = (
++            self.load_specs[request.request_id].lmcache_cached_tokens
++            == request.num_tokens
++        )
++
++        logger.debug(
++            f"[BUG7-FIX] req={request.request_id} "
++            f"num_external_tokens={num_external_tokens} "
++            f"expected={expected_external_tokens} "
++            f"(lmcache={self.load_specs[request.request_id].lmcache_cached_tokens} "
++            f"- vllm={self.load_specs[request.request_id].vllm_cached_tokens}) "
++            f"full_hit={is_full_hit} req.num_tokens={request.num_tokens}"
+         )
++
+         assert (
+-            num_external_tokens
+-            == self.load_specs[request.request_id].lmcache_cached_tokens
+-            - self.load_specs[request.request_id].vllm_cached_tokens
+-            - recalc_last
++            num_external_tokens == expected_external_tokens
+         ), (
+             f"Mismatch in tokens to load: {num_external_tokens} vs "
+             f"{self.load_specs[request.request_id].lmcache_cached_tokens} "
+             "(tokens in lmcache) - "
+             f"{self.load_specs[request.request_id].vllm_cached_tokens} "
+-            "(tokens in vllm) - "
+-            f"{recalc_last} "
+-            "(full lmcache hits subtracts last token to recalculate logits)"
+-            f" for request {request.request_id}"
++            "(tokens in vllm) "
++            f"for request {request.request_id}"
+         )
+ 
+         self.load_specs[request.request_id].can_load = True
++        logger.debug(
++            f"[BUG7-FIX] req={request.request_id} "
++            f"assertion passed, can_load=True"
++        )
+ 
+     @_lmcache_nvtx_annotate
+     def build_connector_meta(
+@@ -1725,7 +1964,16 @@ class LMCacheConnectorV1Impl:
+             # Ignore DP attention mock requests
+             if request.req_id.startswith("mock_req"):
+                 continue
++            # DEBUG: Log load_specs state before pop
++            # logger.info(
++            #     f"[BUILD_META] Before pop for {request.req_id}: "
++            #     f"load_specs keys={list(self.load_specs.keys())}"
++            # )
+             load_spec = self.load_specs.pop(request.req_id, None)
++            # logger.info(
++            #     f"[BUILD_META] After pop for {request.req_id}: "
++            #     f"load_spec={load_spec}"
++            # )
+             num_tokens_to_compute = (
+                 request.num_computed_tokens
+                 + scheduler_output.num_scheduled_tokens[request.req_id]
+@@ -1733,22 +1981,43 @@ class LMCacheConnectorV1Impl:
+             lmcache_cached_tokens = 0
+             if load_spec is not None:
+                 lmcache_cached_tokens = load_spec.lmcache_cached_tokens
++                # logger.info(
++                #     f"[BUILD_META] Using LoadSpec for {request.req_id}: "
++                #     f"lmcache_cached={lmcache_cached_tokens}, can_load={load_spec.can_load}"
++                # )
++                # Ensure num_tokens_to_compute includes lmcache cached tokens
++                # so that RequestTracker.token_ids has enough tokens for retrieve
++                num_tokens_to_compute = max(num_tokens_to_compute, lmcache_cached_tokens)
++            else:
++                # logger.info(f"[BUILD_META] No LoadSpec found for {request.req_id}")
++                pass
+             request_priority = self._requests_priority.pop(request.req_id, 0)
+ 
+-            skip_save = force_skip_save or (
++            # Permanent skip_save: force_skip_save or priority > limit
++            # These are stored in RequestTracker and persist across batches.
++            # is_recompute is NOT stored here - it's a temporary condition
++            # passed to ReqMeta.from_request_tracker() per batch.
++            permanent_skip_save = force_skip_save or (
+                 self.config.priority_limit is not None
+                 and request_priority > self.config.priority_limit
+             )
++            if scheduler_output.is_recompute:
++                logger.debug(
++                    "[RECOMPUTE] Skipping save for recompute task req=%s",
++                    request.req_id
++                )
+ 
+             request_tracker = RequestTracker.from_new_request(
+                 self.config,
+                 request,
+                 num_tokens_to_compute,
+                 lmcache_cached_tokens,
+-                skip_save,
++                permanent_skip_save,  # Only permanent reasons stored in tracker
+             )
+             self._request_trackers[request.req_id] = request_tracker
+ 
++            # Get full_prompt_token_ids for retrieve (for chunked prefill with bidirectional loading)
++            full_prompt_token_ids = self._prompt_token_ids_cache.pop(request.req_id, None)
+             req_meta = ReqMeta.from_request_tracker(
+                 request_tracker,
+                 self._block_size,
+@@ -1756,6 +2025,8 @@ class LMCacheConnectorV1Impl:
+                 load_spec=load_spec,
+                 discard_partial_chunks=self._discard_partial_chunks,
+                 save_decode_cache=self._save_decode_cache,
++                full_prompt_token_ids=full_prompt_token_ids,
++                is_recompute=scheduler_output.is_recompute,  # Temporary condition
+             )
+             if req_meta is not None:
+                 meta.add_request(req_meta)
+@@ -1795,6 +2066,8 @@ class LMCacheConnectorV1Impl:
+                     all_token_ids=all_token_ids,
+                 )
+ 
++                # Get full_prompt_token_ids for retrieve (for chunked prefill with bidirectional loading)
++                full_prompt_token_ids = self._prompt_token_ids_cache.pop(req.req_id, None)
+                 req_meta = ReqMeta.from_request_tracker(
+                     request_tracker,
+                     self._block_size,
+@@ -1802,6 +2075,8 @@ class LMCacheConnectorV1Impl:
+                     load_spec=load_spec,
+                     discard_partial_chunks=self._discard_partial_chunks,
+                     save_decode_cache=self._save_decode_cache,
++                    full_prompt_token_ids=full_prompt_token_ids,
++                    is_recompute=scheduler_output.is_recompute,  # Temporary condition
+                 )
+                 if req_meta is not None:
+                     meta.add_request(req_meta)
+@@ -1861,9 +2136,12 @@ class LMCacheConnectorV1Impl:
+                     f"{max(lmcache_cached_tokens, vllm_cached_tokens)}"
+                 )
+ 
+-            # Pass all_token_ids for preempted requests to restore
+-            # token_ids correctly for chunk key computation
+-            all_token_ids = list(request.all_token_ids) if preempted else None
++            # Pass all_token_ids when needed to restore token_ids correctly
++            # for chunk key computation. This is needed for:
++            # 1. Preempted requests
++            # 2. Bidirectional loading when lmcache_cached_tokens > current tokens
++            need_all_tokens = preempted or lmcache_cached_tokens > 0
++            all_token_ids = list(request.all_token_ids) if need_all_tokens else None
+ 
+             request_tracker.update(
+                 new_token_ids,
+@@ -1874,6 +2152,8 @@ class LMCacheConnectorV1Impl:
+                 all_token_ids=all_token_ids,
+             )
+ 
++            # Get full_prompt_token_ids for retrieve (for chunked prefill with bidirectional loading)
++            full_prompt_token_ids = self._prompt_token_ids_cache.pop(req_id, None)
+             req_meta = ReqMeta.from_request_tracker(
+                 request_tracker,
+                 self._block_size,
+@@ -1881,6 +2161,8 @@ class LMCacheConnectorV1Impl:
+                 load_spec=load_spec,
+                 discard_partial_chunks=self._discard_partial_chunks,
+                 save_decode_cache=self._save_decode_cache,
++                full_prompt_token_ids=full_prompt_token_ids,
++                is_recompute=scheduler_output.is_recompute,  # Temporary condition
+             )
+             if req_meta is not None:
+                 meta.add_request(req_meta)
+@@ -1901,6 +2183,16 @@ class LMCacheConnectorV1Impl:
+                 lookup_id
+             )
+ 
++        # Free PD backend buffer for finished requests on the decoder side
++        # to prevent buffer exhaustion under sustained load.
++        if self.kv_role == "kv_consumer" and self.lmcache_engine is not None:
++            token_ids = getattr(request, "prompt_token_ids", None)
++            if token_ids is not None and len(token_ids) > 0:
++                self.lmcache_engine.clear(
++                    tokens=list(token_ids),
++                    locations=["PDBackend"],
++                )
++
+         params = (
+             request.kv_transfer_params
+             if hasattr(request, "kv_transfer_params")
+@@ -1922,3 +2214,103 @@ class LMCacheConnectorV1Impl:
+         if self.lmcache_engine is not None:
+             return self.lmcache_engine.get_kv_events()
+         return []
++
++    @_lmcache_nvtx_annotate
++    def get_chunk_cache_status(
++        self,
++        token_ids: Union[torch.Tensor, list[int]],
++        request_configs: Optional[dict] = None,
++        request_id: Optional[str] = None,
++        pin: bool = False,
++    ) -> tuple[list[int], list[int]]:
++        """
++        Query the cache status for each chunk of the given token sequence.
++
++        This interface is designed for the scheduler to query detailed cache
++        information about each chunk before making scheduling decisions.
++
++        Args:
++            token_ids: The token IDs to query (can be torch.Tensor or list[int])
++            request_configs: Optional configs of the request, includes tags
++                and other configs
++            request_id: The request ID for pin tracking (required when pin=True)
++            pin: Whether to pin the chunks to prevent eviction
++
++        Returns:
++            A tuple of (locations, chunk_hashes):
++                - locations: list[int] where each element indicates chunk location:
++                    0 = not found (cache miss)
++                    1 = found in CPU memory (LocalCPUBackend)
++                    2 = found in SSD/disk (LocalDiskBackend)
++                - chunk_hashes: list[int] containing the hash of each chunk
++
++        Note:
++            This method is intended for use on the scheduler side.
++            It uses the lookup_client to communicate with the worker side
++            where the actual cache storage resides.
++        """
++        if self.lookup_client is None:
++            logger.warning(
++                "get_chunk_cache_status called but lookup_client is None. "
++                "This method should only be called on the scheduler side."
++            )
++            return [], []
++
++        return self.lookup_client.lookup_chunk_status(
++            token_ids=token_ids,
++            request_configs=request_configs,
++            lookup_id=request_id,
++            pin=pin,
++        )
++
++    @_lmcache_nvtx_annotate
++    def lookup_unpin(self, request_id: str) -> None:
++        """
++        Unpin previously pinned chunks for a request.
++
++        This should be called after IO completion or when a request is aborted
++        to release the pinned chunks.
++
++        Args:
++            request_id: The request ID whose chunks should be unpinned
++
++        Note:
++            This method should be called on the scheduler side.
++            It uses the lookup_client to communicate with the worker side.
++        """
++        # [BUG10-DEBUG]
++        logger.info(
++            "[BUG10] LMCacheConnectorV1Impl.lookup_unpin req=%s "
++            "has_engine=%s",
++            request_id, self.lmcache_engine is not None,
++        )
++        if self.lmcache_engine is not None:
++            self.lmcache_engine.lookup_unpin(request_id)
++        else:
++            logger.warning(
++                "lookup_unpin called but lmcache_engine is None. "
++                "This method should only be called on the worker side."
++            )
++
++    def get_pinned_prefetch_stats(self) -> dict:
++        """
++        Get real-time statistics on chunks currently pinned in CPU memory.
++
++        Returns:
++            dict: Dictionary containing:
++                - pinned_count: Number of currently pinned memory objects
++                - pinned_bytes: Total bytes of pinned memory objects
++
++        Note:
++            On scheduler side, this queries the worker via ZMQ.
++            On worker side, this reads directly from the local monitor.
++        """
++        # If we have lmcache_engine (worker side or bypass mode), use it directly
++        if self.lmcache_engine is not None:
++            return self.lmcache_engine.get_pinned_chunk_stats()
++
++        # On scheduler side, query via lookup_client (ZMQ)
++        if self.lookup_client is not None:
++            return self.lookup_client.get_pinned_stats()
++
++        return {"pinned_count": 0, "pinned_bytes": 0}
+diff --git a/lmcache/observability.py b/lmcache/observability.py
+index 14692ae..f02941d 100644
+--- a/lmcache/observability.py
++++ b/lmcache/observability.py
+@@ -64,6 +64,7 @@ class LMCacheStats:
+ 
+     active_memory_objs_count: int  # the number of active memory objects
+     pinned_memory_objs_count: int  # the number of pinned memory objects
++    pinned_memory_bytes: int  # the total bytes of pinned memory objects
+ 
+     # Distribution measurements
+     time_to_retrieve: List[float]
+@@ -205,6 +206,7 @@ class LMCStatsMonitor:
+ 
+         self.active_memory_objs_count = 0
+         self.pinned_memory_objs_count = 0
++        self.pinned_memory_bytes = 0
+ 
+         self.retrieve_requests: Dict[int, RetrieveRequestStats] = {}
+         self.store_requests: Dict[int, StoreRequestStats] = {}
+@@ -397,6 +399,10 @@ class LMCStatsMonitor:
+     def update_pinned_memory_objs_count(self, delta: int):
+         self.pinned_memory_objs_count += delta
+ 
++    @thread_safe
++    def update_pinned_memory_bytes(self, delta: int):
++        self.pinned_memory_bytes += delta
++
+     @thread_safe
+     def update_interval_vllm_hit_tokens(self, delta: int):
+         self.interval_vllm_hit_tokens += delta
+@@ -561,6 +567,7 @@ class LMCStatsMonitor:
+             local_storage_usage_bytes=self.local_storage_usage_bytes,
+             active_memory_objs_count=self.active_memory_objs_count,
+             pinned_memory_objs_count=self.pinned_memory_objs_count,
++            pinned_memory_bytes=self.pinned_memory_bytes,
+             time_to_retrieve=time_to_retrieve,
+             time_to_store=time_to_store,
+             retrieve_speed=retrieve_speed,
+@@ -785,6 +792,13 @@ class PrometheusLogger:
+             multiprocess_mode="sum",
+         )
+ 
++        self.gauge_pinned_memory_bytes = self._gauge_cls(
++            name="lmcache:pinned_memory_bytes",
++            documentation="The total bytes of pinned memory objects",
++            labelnames=labelnames,
++            multiprocess_mode="sum",
++        )
++
+         time_to_retrieve_buckets = [
+             0.001,
+             0.005,
+@@ -1331,6 +1345,9 @@ class PrometheusLogger:
+         self._log_gauge(
+             self.gauge_pinned_memory_objs_count, stats.pinned_memory_objs_count
+         )
++        self._log_gauge(
++            self.gauge_pinned_memory_bytes, stats.pinned_memory_bytes
++        )
+ 
+     @staticmethod
+     def _metadata_to_labels(metadata: LMCacheEngineMetadata):
+diff --git a/lmcache/v1/cache_engine.py b/lmcache/v1/cache_engine.py
+index 54cced7..f92750a 100644
+--- a/lmcache/v1/cache_engine.py
++++ b/lmcache/v1/cache_engine.py
+@@ -19,6 +19,8 @@ import time
+ 
+ # Third Party
+ import torch
++from dsched.trace.perfetto_collector import (
++    is_perfetto_enabled, record_kv_load_start, record_kv_load_end)
+ 
+ # First Party
+ from lmcache.config import LMCacheEngineMetadata
+@@ -196,6 +198,8 @@ class LMCacheEngine:
+         self.lookup_pins: dict[str, dict[str, list]] = defaultdict(
+             lambda: defaultdict(list)
+         )
++        # lookup_id -> per-chunk metadata used for prefix unpin.
++        self.lookup_pin_details: dict[str, list[dict[str, Any]]] = {}
+ 
+         InitializeUsageContext(config, metadata)
+         self.stats_monitor = LMCStatsMonitor.GetOrCreate()
+@@ -653,6 +657,9 @@ class LMCacheEngine:
+             "gpu_connector is required for retrieve operation"
+         )
+ 
++        # Request ID is used for perf stats and tracing.
++        req_id = kwargs.get("req_id")
++
+         tot_kv_size = 0
+         t = time.perf_counter()
+ 
+@@ -675,20 +682,21 @@ class LMCacheEngine:
+ 
+         reordered_chunks: List[ProcessedChunk] = []
+         if not self._is_passive():
+-            if self.async_loading:
+-                reordered_chunks, tot_kv_size = self._async_process_tokens_internal(  # noqa: E501
+-                    tokens,
+-                    mask,
+-                    ret_mask,
+-                    **kwargs,
+-                )
+-            else:
+-                reordered_chunks, tot_kv_size = self._process_tokens_internal(
+-                    tokens,
+-                    mask,
+-                    ret_mask,
+-                    **kwargs,
+-                )
++            # do not use async loading for now
++            # if self.async_loading:
++            #     reordered_chunks, tot_kv_size = self._async_process_tokens_internal(  # noqa: E501
++            #         tokens,
++            #         mask,
++            #         ret_mask,
++            #         **kwargs,
++            #     )
++            # else:
++            reordered_chunks, tot_kv_size = self._process_tokens_internal(
++                tokens,
++                mask,
++                ret_mask,
++                **kwargs,
++            )
+         if self.save_only_first_rank:
+             with torch.cuda.stream(self.broadcast_stream):
+                 self._broadcast_or_receive_memory_objs(
+@@ -711,9 +719,23 @@ class LMCacheEngine:
+         # RDMA is another example.
+         if len(reordered_chunks) > 0:
+             _, memory_objs, starts, ends = zip(*reordered_chunks, strict=False)
++            _perfetto = is_perfetto_enabled()
++            if _perfetto:
++                _num_load_tokens = sum(e - s for s, e in zip(starts, ends))
++                record_kv_load_start(
++                    req_id=req_id or "",
++                    num_tokens=_num_load_tokens,
++                    num_chunks=len(reordered_chunks),
++                )
+             self.gpu_connector.batched_to_gpu(
+                 list(memory_objs), list(starts), list(ends), **kwargs
+             )
++            if _perfetto:
++                record_kv_load_end(
++                    req_id=req_id or "",
++                    num_tokens=_num_load_tokens,
++                    num_chunks=len(reordered_chunks),
++                )
+ 
+         # TODO(Jiayi): Remove the following for loop with batched operations
+         # TODO(Jiayi): Need to refactor the `remove_after_retrieve` logic.
+@@ -722,6 +744,7 @@ class LMCacheEngine:
+                 assert self.storage_manager is not None
+                 self.storage_manager.remove(key)
+             memory_obj.ref_count_down()
++            logger.debug("req %s Retrieved chunk %s", monitor_req_id, key, extra={"request_id": monitor_req_id})
+ 
+         onload_time = time.perf_counter() - t
+ 
+@@ -750,6 +773,17 @@ class LMCacheEngine:
+             onload_time * 1000,
+             tot_kv_size / onload_time / 1024**3 if onload_time > 0 else 0,
+         )
++
++        # NOTE: Do NOT unpin here - let wait_for_save() handle the unpin
++        # to avoid double unpin when multiple requests are in the same batch.
++        # The req_id is used as lookup_id for pin tracking
++        req_id = kwargs.get("req_id")
++        if req_id:
++            logger.debug(
++                "retrieve() completed for req_id=%s, unpin will be handled by wait_for_save()",
++                req_id
++            )
++
+         return ret_mask
+ 
+     @_lmcache_nvtx_annotate
+@@ -833,6 +867,8 @@ class LMCacheEngine:
+ 
+             ret_mask[start:end] = True
+ 
++        req_id = kwargs.get("req_id", "")
++
+         if keys:
+             # Transpose the keys into layer major format
+             keys_layer_major = [list(row) for row in zip(*keys, strict=False)]
+@@ -853,6 +889,7 @@ class LMCacheEngine:
+             mem_obj_consumer = self.gpu_connector.batched_to_gpu(starts, ends, **kwargs)
+             next(mem_obj_consumer)
+ 
++
+             to_count_down = []
+             for layer_id in range(self.num_layers):
+                 task = next(get_generator)
+@@ -873,6 +910,7 @@ class LMCacheEngine:
+             for mem_obj in to_count_down:
+                 mem_obj.ref_count_down()
+         else:
++            _perfetto = False
+             # If no cache are found, we still need to yield to avoid
+             # `StopIteration`
+             for layer_id in range(self.num_layers):
+@@ -883,6 +921,13 @@ class LMCacheEngine:
+         # synchronize the last layer
+         next(mem_obj_consumer)
+ 
++        if _perfetto:
++            record_kv_load_end(
++                req_id=req_id or "",
++                num_tokens=_num_load_tokens,
++                num_chunks=len(keys),
++            )
++
+         retrieved_tokens = torch.sum(ret_mask)
+         self.stats_monitor.on_retrieve_finished(monitor_req_id, retrieved_tokens)
+         logger.info(
+@@ -891,6 +936,16 @@ class LMCacheEngine:
+             f"out of total {len(tokens)} tokens"
+         )
+ 
++        # Unpin chunks after retrieve completes (for TOCTOU protection)
++        # The req_id is used as lookup_id for pin tracking
++        req_id = kwargs.get("req_id")
++        if req_id and req_id in self.lookup_pins:
++            self.lookup_unpin(req_id)
++            logger.debug(
++                "Unpinned chunks for request %s after retrieve_layer completion",
++                req_id
++            )
++
+         yield ret_mask
+ 
+     @_lmcache_nvtx_annotate
+@@ -903,6 +958,7 @@ class LMCacheEngine:
+         lookup_id: Optional[str] = None,
+         pin: bool = False,
+         request_configs: Optional[dict] = None,
++        num_computed_tokens: int = 0,
+     ) -> int:
+         """
+         Checks the existence of KV cache of the tokens from the cache engine.
+@@ -970,6 +1026,10 @@ class LMCacheEngine:
+                             )
+                             location = next(iter(block_mapping.keys()))
+                             self.lookup_pins[lookup_id][location].extend(key_all_layers)
++                            logger.info(
++                                "Recorded lookup_pins (layerwise) for lookup_id=%s, location=%s, num_keys=%d",
++                                lookup_id, location, len(key_all_layers)
++                            )
+                         res = end
+                         continue
+                     return res
+@@ -992,6 +1052,11 @@ class LMCacheEngine:
+                         "lookup_id is required when pin is True"
+                     )
+                     self.lookup_pins[lookup_id] = block_mapping
++                    logger.info(
++                        "Recorded lookup_pins for lookup_id=%s, locations=%s, num_keys=%d",
++                        lookup_id, list(block_mapping.keys()),
++                        sum(len(v) for v in block_mapping.values())
++                    )
+                 for idx, (start, end, key) in enumerate(chunk_info_list):
+                     if idx < hit_chunks:
+                         res = end
+@@ -1007,6 +1072,159 @@ class LMCacheEngine:
+                 # touch_cache is tightly coupled with batched_contains
+                 self.storage_manager.touch_cache()
+ 
++    @_lmcache_nvtx_annotate
++    def lookup_detailed(
++        self,
++        tokens: Optional[Union[torch.Tensor, List[int]]] = None,
++        hashes: Optional[List[int]] = None,
++        offsets: Optional[List[int]] = None,
++        search_range: Optional[List[str]] = None,
++        request_configs: Optional[dict] = None,
++        lookup_id: Optional[str] = None,
++        pin: bool = False,
++        skip_pin_prefix: int = 0,
++    ) -> Tuple[List[int], List[int]]:
++        """
++        Checks the existence of KV cache of the tokens from the cache engine
++        and returns detailed information about each chunk's location.
++
++        Unlike the regular lookup() method which stops at the first miss,
++        this method checks ALL chunks and returns their individual statuses.
++
++        :param Optional[Union[torch.Tensor, List[int]]] tokens: the input tokens,
++        with shape [seq_len]
++
++        :param Optional[List[int]] hashes: the input hashes, with length [num_chunks]
++        :param Optional[List[int]] offsets: the offsets of each chunk,
++        with length [num_chunks]
++
++        :param Optional[List[str]] search_range: The range of storage backends
++        to search in. Should be a subset of
++        ["LocalCPUBackend", "LocalDiskBackend"] for now.
++        If None, search in all backends.
++
++        :param Optional[dict] request_configs: the configs of the request.
++
++        :param Optional[str] lookup_id: the lookup ID for pin tracking.
++            Required when pin is True.
++
++        :param bool pin: whether to pin the chunks to prevent eviction.
++            If True, the chunks will be pinned and tracked in lookup_pins.
++
++        :param int skip_pin_prefix: Number of leading chunks to skip pinning.
++            Chunks with index < skip_pin_prefix will still be checked for
++            location but will NOT be pinned. Used to avoid pinning chunks
++            that are already in GPU prefix cache.
++
++        :return: A tuple of (locations, chunk_hashes):
++            - locations: List[int] where each element indicates chunk location:
++                0 = not found (cache miss)
++                1 = found in CPU memory (LocalCPUBackend)
++                2 = found in SSD/disk (LocalDiskBackend)
++            - chunk_hashes: List[int] containing the hash of each chunk
++        """
++        assert self.storage_manager is not None
++        if pin:
++            assert lookup_id is not None, "lookup_id is required when pin is True"
++
++        locations: List[int] = []
++        chunk_hashes: List[int] = []
++
++        # Backend name to location code mapping
++        backend_to_location = {
++            "LocalCPUBackend": 1,
++            "LocalDiskBackend": 2,
++        }
++
++        # Track pinned keys by location for later unpin
++        pinned_keys_by_location: dict = {}
++        pinned_chunk_details: list[dict[str, Any]] = []
++        chunk_size = max(1, int(getattr(self.config, "chunk_size", 1)))
++
++        chunk_info_iterator = self.token_database.process_tokens(
++            tokens=tokens,
++            hashes=hashes,
++            offsets=offsets,
++            request_configs=request_configs,
++        )
++
++        # Collect keys for caching so IOTaskWorker can skip _make_key_by_hash
++        keys_to_cache: list[CacheEngineKey] = []
++
++        if self.use_layerwise:
++            for chunk_idx, (start, end, key) in enumerate(chunk_info_iterator):
++                assert isinstance(key, CacheEngineKey)
++                chunk_hashes.append(key.chunk_hash)
++                keys_to_cache.append(key)
++
++                should_pin = pin and (chunk_idx >= skip_pin_prefix)
++
++                # Check the first layer's key to determine location
++                key_all_layers = key.split_layers(self.num_layers)
++                location = self.storage_manager.contains(
++                    key_all_layers[0], search_range, pin=should_pin
++                )
++
++                if location is None:
++                    locations.append(0)  # Not found
++                else:
++                    locations.append(backend_to_location.get(location, 0))
++                    if should_pin and location:
++                        if location not in pinned_keys_by_location:
++                            pinned_keys_by_location[location] = []
++                        pinned_keys_by_location[location].extend(key_all_layers)
++                        pinned_chunk_details.append(
++                            {
++                                "keys": key_all_layers,
++                                "chunk_idx": start // chunk_size,
++                            }
++                        )
++        else:
++            chunk_info_list = []
++            for chunk_info in chunk_info_iterator:
++                assert isinstance(chunk_info[2], CacheEngineKey)
++                chunk_info_list.append(chunk_info)
++
++            # Check each key's location
++            for chunk_idx, (start, end, key) in enumerate(chunk_info_list):
++                chunk_hashes.append(key.chunk_hash)
++                keys_to_cache.append(key)
++
++                should_pin = pin and (chunk_idx >= skip_pin_prefix)
++                location = self.storage_manager.contains(
++                    key, search_range, pin=should_pin)
++
++                if location is None:
++                    locations.append(0)  # Not found
++                else:
++                    locations.append(backend_to_location.get(location, 0))
++                    if should_pin and location:
++                        if location not in pinned_keys_by_location:
++                            pinned_keys_by_location[location] = []
++                        pinned_keys_by_location[location].append(key)
++                        pinned_chunk_details.append(
++                            {
++                                "keys": [key],
++                                "chunk_idx": start // chunk_size,
++                            }
++                        )
++
++        # Cache keys so IOTaskWorker can look them up by (req_id, chunk_idx)
++        # instead of re-computing via _make_key_by_hash
++        if lookup_id and keys_to_cache:
++            self.token_database.cache_keys_for_request(
++                lookup_id, keys_to_cache)
++
++        # Store pinned keys mapping for later unpin
++        if pin and pinned_keys_by_location:
++            self.lookup_pins[lookup_id] = pinned_keys_by_location
++            self.lookup_pin_details[lookup_id] = pinned_chunk_details
++            self.storage_manager.touch_cache()
++        elif pin:
++            self.lookup_pin_details.pop(lookup_id, None)
++
++        return locations, chunk_hashes
++
+     @_lmcache_nvtx_annotate
+     def move(
+         self,
+@@ -1274,12 +1492,112 @@ class LMCacheEngine:
+ 
+         return num_tokens
+ 
++    @_lmcache_nvtx_annotate
++    def lookup_unpin_prefix(
++        self,
++        lookup_id: str,
++        upto_chunk_idx: int,
++    ) -> None:
++        pin_mapping = self.lookup_pins.get(lookup_id)
++        if pin_mapping is None:
++            return
++        if upto_chunk_idx < 0:
++            return
++
++        pin_details = self.lookup_pin_details.get(lookup_id, [])
++        assert self.storage_manager is not None
++
++        chunk_idx_by_key: dict[CacheEngineKey, int] = {}
++        for detail in pin_details:
++            chunk_idx = int(detail.get("chunk_idx", -1))
++            if chunk_idx < 0:
++                continue
++            keys = detail.get("keys", [])
++            if not isinstance(keys, list):
++                continue
++            for key in keys:
++                if isinstance(key, CacheEngineKey):
++                    chunk_idx_by_key[key] = chunk_idx
++
++        keys_to_unpin_by_location: dict[str, list[CacheEngineKey]] = defaultdict(list)
++        keys_to_keep_by_location: dict[str, list[CacheEngineKey]] = defaultdict(list)
++
++        for location, keys in pin_mapping.items():
++            for key in keys:
++                chunk_idx = chunk_idx_by_key.get(key, -1)
++                if chunk_idx >= 0 and chunk_idx <= upto_chunk_idx:
++                    keys_to_unpin_by_location[location].append(key)
++                else:
++                    keys_to_keep_by_location[location].append(key)
++
++        unpin_count = sum(len(v) for v in keys_to_unpin_by_location.values())
++        keep_count = sum(len(v) for v in keys_to_keep_by_location.values())
++        logger.debug(
++            "lookup_unpin_prefix lookup_id=%s upto_chunk_idx=%d "
++            "unpin_count=%d keep_count=%d will_pop_entry=%s",
++            lookup_id, upto_chunk_idx,
++            unpin_count, keep_count, keep_count == 0,
++        )
++
++        for location, keys in keys_to_unpin_by_location.items():
++            if not keys:
++                continue
++            self.storage_manager.batched_unpin(
++                keys,
++                [location],
++            )
++
++        if keys_to_keep_by_location:
++            self.lookup_pins[lookup_id] = {
++                location: keys
++                for location, keys in keys_to_keep_by_location.items()
++                if len(keys) > 0
++            }
++            remaining_details = [
++                detail
++                for detail in pin_details
++                if int(detail.get("chunk_idx", -1)) > upto_chunk_idx
++            ]
++            if remaining_details:
++                self.lookup_pin_details[lookup_id] = remaining_details
++            else:
++                self.lookup_pin_details.pop(lookup_id, None)
++        else:
++            self.lookup_pins.pop(lookup_id, None)
++            self.lookup_pin_details.pop(lookup_id, None)
++            # Clear pre-computed key cache only when all lookup pins are released.
++            self.token_database.clear_cached_keys(lookup_id)
++
++    def add_io_pin(self, lookup_id: str, cache_key: CacheEngineKey,
++                   chunk_idx: int, location: str = "LocalCPUBackend"):
++        """Register an IO worker pin into lookup_pins for unified unpin.
++
++        After IO worker calls memory_obj.pin(), it registers here so that
++        wait_for_save -> lookup_unpin_prefix can release both lookup pins
++        and IO worker pins in a single path.
++        """
++        self.lookup_pins.setdefault(lookup_id, {}).setdefault(
++            location, []).append(cache_key)
++        self.lookup_pin_details.setdefault(lookup_id, []).append({
++            "keys": [cache_key],
++            "chunk_idx": chunk_idx,
++        })
++
+     @_lmcache_nvtx_annotate
+     def lookup_unpin(self, lookup_id: str) -> None:
+-        if lookup_id in self.lookup_pins:
++        pin_mapping = self.lookup_pins.pop(lookup_id, None)
++        self.lookup_pin_details.pop(lookup_id, None)
++        num_keys = sum(len(v) for v in pin_mapping.values()) if pin_mapping else 0
++        logger.debug(
++            "lookup_unpin lookup_id=%s has_mapping=%s num_keys=%d",
++            lookup_id, pin_mapping is not None, num_keys,
++        )
++        if pin_mapping is not None:
+             assert self.storage_manager is not None
+-            for location, keys in self.lookup_pins.pop(lookup_id).items():
++            for location, keys in pin_mapping.items():
+                 self.storage_manager.batched_unpin(keys, [location])
++        # Also clear pre-computed key cache for this request
++        self.token_database.clear_cached_keys(lookup_id)
+ 
+     @_lmcache_nvtx_annotate
+     def clear(
+@@ -1466,19 +1784,25 @@ class LMCacheEngine:
+             assert isinstance(key, CacheEngineKey)
+             chunk_infos.append((key, start, end))
+ 
+-        # block_mapping: location -> [(CacheEngineKey, start, end)]
+-        if (
+-            skip_contains_check
+-            and len(self.storage_manager.non_allocator_backends) == 1
+-        ):
+-            location = self.storage_manager.non_allocator_backends[0]
+-            block_mapping = {location: chunk_infos}
+-        else:
+-            block_mapping = self.storage_manager.get_block_mapping(chunk_infos)
++        # # block_mapping: location -> [(CacheEngineKey, start, end)]
++        # if (
++        #     skip_contains_check
++        #     and len(self.storage_manager.non_allocator_backends) == 1
++        # ):
++        #     location = self.storage_manager.non_allocator_backends[0]
++        #     block_mapping = {location: chunk_infos}
++        #     logger.info(f"block_mapping: {block_mapping}")
++        # else:
++        block_mapping = self.storage_manager.get_block_mapping(chunk_infos)
+ 
+         last_failed_block_start = None
+         for location, blocks in block_mapping.items():
+             keys = [key for key, _, _ in blocks]
++            assert location != "LocalDiskBackend", (
++                "Disk backend read is disable in _process_tokens_internal"
++            )
++            # logger.info(f"keys : {keys}")
++            # logger.info(f"location : {location}")
+             memory_objs = self.storage_manager.batched_get(
+                 keys=keys,
+                 location=location,
+@@ -1666,6 +1990,19 @@ class LMCacheEngine:
+             compress_slot_mapping(slot_mapping_list),
+         )
+ 
++    def get_pinned_chunk_stats(self) -> dict:
++        """Return pinned memory statistics for IO-prefetched chunks.
++
++        Returns:
++            dict: Dictionary containing:
++                - pinned_count: Number of currently pinned memory objects
++                - pinned_bytes: Total bytes of pinned memory objects
++        """
++        return {
++            "pinned_count": TensorMemoryObj.monitor.pinned_memory_objs_count,
++            "pinned_bytes": TensorMemoryObj.monitor.pinned_memory_bytes,
++        }
++
+ 
+ class LMCacheEngineBuilder:
+     _instances: Dict[str, LMCacheEngine] = {}
+diff --git a/lmcache/v1/lookup_client/abstract_client.py b/lmcache/v1/lookup_client/abstract_client.py
+index a3effe2..de4db3d 100644
+--- a/lmcache/v1/lookup_client/abstract_client.py
++++ b/lmcache/v1/lookup_client/abstract_client.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # Standard
+-from typing import TYPE_CHECKING, Optional, Union
++from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+ import abc
+ 
+ # Third Party
+@@ -79,3 +79,39 @@ class LookupClientInterface(metaclass=abc.ABCMeta):
+             lookup_id: The lookup ID whose status needs to be cleared.
+         """
+         return
++
++    def lookup_chunk_status(
++        self,
++        token_ids: Union[torch.Tensor, List[int]],
++        request_configs: Optional[dict] = None,
++        lookup_id: Optional[str] = None,
++        pin: bool = False,
++        skip_pin_prefix: int = 0,
++    ) -> Tuple[List[int], List[int]]:
++        """
++        Query the cache status for each chunk of the given token sequence.
++
++        Unlike lookup() which returns only the number of cached prefix tokens,
++        this method returns detailed information about each chunk's cache location.
++
++        Args:
++            token_ids: The token IDs to query
++            request_configs: The configs of the request, includes tags and other configs
++            lookup_id: The lookup ID for pin tracking (required when pin=True)
++            pin: Whether to pin the chunks to prevent eviction
++            skip_pin_prefix: Number of leading chunks to skip pinning for.
++                These chunks will still be checked for location (included in
++                the returned locations list), but will NOT be pinned even
++                when pin=True. Used to skip chunks already in GPU cache.
++
++        Returns:
++            A tuple of (locations, chunk_hashes):
++                - locations: List[int] where each element indicates chunk location:
++                    0 = not found (cache miss)
++                    1 = found in CPU memory (LocalCPUBackend)
++                    2 = found in SSD/disk (LocalDiskBackend)
++                - chunk_hashes: List[int] containing the hash of each chunk
++        """
++        raise NotImplementedError(
++            "lookup_chunk_status is not implemented for this client"
++        )
+diff --git a/lmcache/v1/lookup_client/lmcache_lookup_client.py b/lmcache/v1/lookup_client/lmcache_lookup_client.py
+index 1fa2eea..8efe8e5 100644
+--- a/lmcache/v1/lookup_client/lmcache_lookup_client.py
++++ b/lmcache/v1/lookup_client/lmcache_lookup_client.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # Standard
+ from collections import namedtuple
+-from typing import TYPE_CHECKING, Optional, Union
++from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+ import json
+ import threading
+ 
+@@ -28,6 +28,11 @@ if TYPE_CHECKING:
+ 
+ logger = init_logger(__name__)
+ 
++# Message type constants for ZMQ protocol
++MSG_TYPE_LOOKUP_CHUNK_STATUS = b"CHUNK_STATUS"
++MSG_TYPE_LOOKUP_CHUNK_STATUS_PIN = b"CHUNK_STATUS_PIN"
++MSG_TYPE_GET_PINNED_STATS = b"GET_PINNED_STATS"
++
+ 
+ class LMCacheLookupClient(LookupClientInterface):
+     """
+@@ -51,6 +56,7 @@ class LMCacheLookupClient(LookupClientInterface):
+         metadata: LMCacheEngineMetadata,
+     ):
+         self.encoder = msgspec.msgpack.Encoder()
++        self.decoder = msgspec.msgpack.Decoder()
+         self.ctx = get_zmq_context(use_asyncio=False)
+         self.config = config
+         rpc_port = vllm_config.kv_transfer_config.get_from_extra_config(
+@@ -270,6 +276,179 @@ class LMCacheLookupClient(LookupClientInterface):
+         """Return True as LMCacheLookupClient supports producer kvcache reuse"""
+         return True
+ 
++    def lookup_chunk_status(
++        self,
++        token_ids: Union[torch.Tensor, List[int]],
++        request_configs: Optional[dict] = None,
++        lookup_id: Optional[str] = None,
++        pin: bool = False,
++        skip_pin_prefix: int = 0,
++    ) -> Tuple[List[int], List[int]]:
++        """
++        Query the cache status for each chunk of the given token sequence.
++
++        Args:
++            token_ids: The token IDs to query
++            request_configs: The configs of the request
++            lookup_id: The lookup ID for pin tracking (required when pin=True)
++            pin: Whether to pin the chunks to prevent eviction
++            skip_pin_prefix: Number of leading chunks to skip pinning for.
++                Chunks are still checked for location but not pinned.
++
++        Returns:
++            A tuple of (locations, chunk_hashes) where:
++                - locations: List[int] - 0=miss, 1=CPU, 2=SSD
++                - chunk_hashes: List[int] - hash of each chunk
++        """
++        if pin:
++            assert lookup_id is not None, "lookup_id is required when pin is True"
++
++        request_configs_str = ""
++        if request_configs is not None and len(request_configs) != 0:
++            request_configs_str = json.dumps(request_configs)
++        request_configs_buf = request_configs_str.encode("utf-8")
++
++        # Encode lookup_id and pin flag
++        lookup_id_buf = (lookup_id or "").encode("utf-8")
++        pin_buf = b"\x01" if pin else b"\x00"
++        skip_pin_prefix_buf = skip_pin_prefix.to_bytes(4, "big", signed=False)
++
++        # Select message type based on pin flag
++        msg_type = MSG_TYPE_LOOKUP_CHUNK_STATUS_PIN if pin else MSG_TYPE_LOOKUP_CHUNK_STATUS
++
++        # Build message: use hashes and offsets for efficiency
++        if not self.enable_blending:
++            hashes = []
++            offsets = []
++            for start, end, key in self.token_database.process_tokens(
++                token_ids, make_key=False
++            ):
++                hashes.append(key)
++                offsets.append(end - start)
++            hash_buf = self.encoder.encode(hashes)
++            offset_buf = self.encoder.encode(offsets)
++            if pin:
++                # With pin: [MSG_TYPE, hash_buf, offset_buf, lookup_id_buf, pin_buf, skip_pin_prefix_buf, request_configs_buf]
++                msg_buf = [
++                    msg_type,
++                    hash_buf,
++                    offset_buf,
++                    lookup_id_buf,
++                    pin_buf,
++                    skip_pin_prefix_buf,
++                    request_configs_buf,
++                ]
++            else:
++                # Legacy format: [MSG_TYPE, hash_buf, offset_buf, request_configs_buf]
++                msg_buf = [
++                    msg_type,
++                    hash_buf,
++                    offset_buf,
++                    request_configs_buf,
++                ]
++        else:
++            tokens_buf = self.encoder.encode(
++                token_ids.tolist() if isinstance(token_ids, torch.Tensor) else token_ids
++            )
++            if pin:
++                # With pin: [MSG_TYPE, tokens_buf, lookup_id_buf, pin_buf, skip_pin_prefix_buf, request_configs_buf]
++                msg_buf = [
++                    msg_type,
++                    tokens_buf,
++                    lookup_id_buf,
++                    pin_buf,
++                    skip_pin_prefix_buf,
++                    request_configs_buf,
++                ]
++            else:
++                # Legacy format: [MSG_TYPE, tokens_buf, request_configs_buf]
++                msg_buf = [
++                    msg_type,
++                    tokens_buf,
++                    request_configs_buf,
++                ]
++
++        all_locations: List[List[int]] = []
++        all_chunk_hashes: List[List[int]] = []
++
++        try:
++            for i in range(self.num_ranks):
++                self.sockets[i].send_multipart(msg_buf, copy=False)
++
++            for i in range(self.num_ranks):
++                resp_frames = self.sockets[i].recv_multipart()
++                # Response format: [locations_encoded, chunk_hashes_encoded]
++                locations = self.decoder.decode(resp_frames[0])
++                chunk_hashes = self.decoder.decode(resp_frames[1])
++                all_locations.append(locations)
++                all_chunk_hashes.append(chunk_hashes)
++
++        except zmq.Again:
++            logger.error("Timeout occurred during lookup_chunk_status")
++            return [], []
++        except zmq.ZMQError as e:
++            logger.error("ZMQ error during lookup_chunk_status: %s", e)
++            return [], []
++
++        # Merge locations across all ranks using worst-case per chunk.
++        # Worst-case priority: MISS(0) > SSD(2) > CPU(1).
++        # If any rank has a chunk on SSD while another has it on CPU,
++        # report as SSD to ensure IO pre-load happens for all ranks.
++        if all_locations and all_chunk_hashes:
++            merged_locations = list(all_locations[0])
++            for rank_idx in range(1, len(all_locations)):
++                rank_locs = all_locations[rank_idx]
++                for chunk_idx in range(min(len(merged_locations),
++                                           len(rank_locs))):
++                    loc_0 = merged_locations[chunk_idx]
++                    loc_r = rank_locs[chunk_idx]
++                    if loc_0 != loc_r:
++                        logger.warning(
++                            "[TP-MERGE] Chunk %d location mismatch: "
++                            "rank0=%d rank%d=%d, using worst-case",
++                            chunk_idx, loc_0, rank_idx, loc_r,
++                        )
++                        # MISS(0) is worst, SSD(2) needs IO, CPU(1) is best
++                        if loc_0 == 0 or loc_r == 0:
++                            merged_locations[chunk_idx] = 0
++                        elif loc_0 == 2 or loc_r == 2:
++                            merged_locations[chunk_idx] = 2
++                        # else both CPU, no change
++            return merged_locations, all_chunk_hashes[0]
++        return [], []
++
++    def get_pinned_stats(self) -> dict:
++        """
++        Query the real-time pinned memory statistics from worker.
++
++        Returns:
++            dict: Dictionary containing:
++                - pinned_count: Number of currently pinned memory objects
++                - pinned_bytes: Total bytes of pinned memory objects
++        """
++        msg_buf = [MSG_TYPE_GET_PINNED_STATS]
++
++        try:
++            # Send to first rank only (stats should be the same across ranks)
++            self.sockets[0].send_multipart(msg_buf, copy=False)
++            resp_frames = self.sockets[0].recv_multipart()
++
++            # Response format: [pinned_count (4 bytes), pinned_bytes (8 bytes)]
++            pinned_count = int.from_bytes(resp_frames[0], "big")
++            pinned_bytes = int.from_bytes(resp_frames[1], "big")
++
++            return {
++                "pinned_count": pinned_count,
++                "pinned_bytes": pinned_bytes,
++            }
++
++        except zmq.Again:
++            logger.warning("Timeout occurred during get_pinned_stats")
++            return {"pinned_count": 0, "pinned_bytes": 0}
++        except zmq.ZMQError as e:
++            logger.warning("ZMQ error during get_pinned_stats: %s", e)
++            return {"pinned_count": 0, "pinned_bytes": 0}
++
+     def __enter__(self):
+         return self
+ 
+@@ -296,6 +475,7 @@ class LMCacheLookupServer:
+ 
+     def __init__(self, lmcache_engine: LMCacheEngine, vllm_config: "VllmConfig"):
+         self.decoder = msgspec.msgpack.Decoder()
++        self.encoder = msgspec.msgpack.Encoder()
+         self.ctx = zmq.Context()  # type: ignore[attr-defined]
+         rpc_port = vllm_config.kv_transfer_config.get_from_extra_config(
+             "lmcache_rpc_port", 0
+@@ -325,39 +505,141 @@ class LMCacheLookupServer:
+                 except zmq.Again:
+                     # Timeout occurred, check running flag and continue
+                     continue
+-                lookup_id = frames[-2].bytes.decode("utf-8")
+-                request_configs_str = frames[-1].bytes.decode("utf-8")
+-                request_configs = None
+-                if request_configs_str != "":
+-                    request_configs = json.loads(request_configs_str)
+-                if not self.enable_blending:
+-                    hash_frames = frames[0]
+-                    offset_frames = frames[1]
+-                    hashes = self.decoder.decode(hash_frames)
+-                    offsets = self.decoder.decode(offset_frames)
+-                    result = self.lmcache_engine.lookup(
+-                        hashes=hashes,
+-                        offsets=offsets,
+-                        lookup_id=lookup_id,
+-                        pin=True,
+-                        request_configs=request_configs,
+-                    )
++
++                # Check if this is a new-style message with message type
++                first_frame = frames[0].bytes
++                if first_frame == MSG_TYPE_LOOKUP_CHUNK_STATUS:
++                    # Handle lookup_chunk_status request (legacy, no pin)
++                    self._handle_chunk_status_request(frames, with_pin=False)
++                elif first_frame == MSG_TYPE_LOOKUP_CHUNK_STATUS_PIN:
++                    # Handle lookup_chunk_status request with pin support
++                    self._handle_chunk_status_request(frames, with_pin=True)
++                elif first_frame == MSG_TYPE_GET_PINNED_STATS:
++                    # Handle get pinned stats request
++                    self._handle_get_pinned_stats_request()
+                 else:
+-                    token_frames = frames[0]
+-                    tokens = self.decoder.decode(token_frames)
+-                    result = self.lmcache_engine.lookup(
+-                        tokens=tokens,
+-                        lookup_id=lookup_id,
+-                        pin=True,
+-                        request_configs=request_configs,
+-                    )
+-                response = result.to_bytes(4, "big")
+-                self.socket.send(response)
++                    # Handle legacy lookup request (backward compatible)
++                    self._handle_lookup_request(frames)
+ 
+         logger.info("lmcache lookup server start on %s", socket_path)
+         self.thread = threading.Thread(target=process_request, daemon=True)
+         self.thread.start()
+ 
++    def _handle_lookup_request(self, frames):
++        """Handle legacy lookup request."""
++        lookup_id = frames[-2].bytes.decode("utf-8")
++        request_configs_str = frames[-1].bytes.decode("utf-8")
++        request_configs = None
++        if request_configs_str != "":
++            request_configs = json.loads(request_configs_str)
++
++        if not self.enable_blending:
++            hash_frames = frames[0]
++            offset_frames = frames[1]
++            hashes = self.decoder.decode(hash_frames)
++            offsets = self.decoder.decode(offset_frames)
++            result = self.lmcache_engine.lookup(
++                hashes=hashes,
++                offsets=offsets,
++                lookup_id=lookup_id,
++                pin=False,
++                request_configs=request_configs,
++                num_computed_tokens=0,
++            )
++        else:
++            token_frames = frames[0]
++            num_computed_tokens = int.from_bytes(frames[1], "big")
++            tokens = self.decoder.decode(token_frames)
++            result = self.lmcache_engine.lookup(
++                tokens=tokens,
++                lookup_id=lookup_id,
++                pin=False,
++                request_configs=request_configs,
++                num_computed_tokens=num_computed_tokens,
++            )
++        response = result.to_bytes(4, "big")
++        self.socket.send(response)
++
++    def _handle_chunk_status_request(self, frames, with_pin: bool = False):
++        """Handle lookup_chunk_status request.
++
++        Args:
++            frames: The ZMQ message frames
++            with_pin: Whether this request includes pin parameters
++
++        Message format for non-blending (legacy):
++            [MSG_TYPE, hash_buf, offset_buf, request_configs_buf]
++        Message format for non-blending (with pin):
++            [MSG_TYPE, hash_buf, offset_buf, lookup_id_buf, pin_buf, skip_pin_prefix_buf, request_configs_buf]
++        Message format for blending (legacy):
++            [MSG_TYPE, tokens_buf, request_configs_buf]
++        Message format for blending (with pin):
++            [MSG_TYPE, tokens_buf, lookup_id_buf, pin_buf, skip_pin_prefix_buf, request_configs_buf]
++        """
++        request_configs_str = frames[-1].bytes.decode("utf-8")
++        request_configs = None
++        if request_configs_str != "":
++            request_configs = json.loads(request_configs_str)
++
++        # Parse pin parameters if present
++        if with_pin:
++            skip_pin_prefix = int.from_bytes(frames[-2].bytes, "big")
++            pin_buf = frames[-3].bytes
++            pin = pin_buf == b"\x01"
++            lookup_id_buf = frames[-4].bytes
++            lookup_id = lookup_id_buf.decode("utf-8") if lookup_id_buf else None
++        else:
++            pin = False
++            lookup_id = None
++            skip_pin_prefix = 0
++
++        # DEBUG-SERVER logging removed
++
++        if not self.enable_blending:
++            hash_frames = frames[1]
++            offset_frames = frames[2]
++            hashes = self.decoder.decode(hash_frames)
++            offsets = self.decoder.decode(offset_frames)
++            locations, chunk_hashes = self.lmcache_engine.lookup_detailed(
++                hashes=hashes,
++                offsets=offsets,
++                request_configs=request_configs,
++                lookup_id=lookup_id,
++                pin=pin,
++                skip_pin_prefix=skip_pin_prefix,
++            )
++        else:
++            token_frames = frames[1]
++            tokens = self.decoder.decode(token_frames)
++            locations, chunk_hashes = self.lmcache_engine.lookup_detailed(
++                tokens=tokens,
++                request_configs=request_configs,
++                lookup_id=lookup_id,
++                pin=pin,
++                skip_pin_prefix=skip_pin_prefix,
++            )
++
++        # DEBUG-SERVER logging removed
++
++        # Send response: [locations_encoded, chunk_hashes_encoded]
++        locations_buf = self.encoder.encode(locations)
++        chunk_hashes_buf = self.encoder.encode(chunk_hashes)
++        self.socket.send_multipart([locations_buf, chunk_hashes_buf])
++
++    def _handle_get_pinned_stats_request(self):
++        """Handle get pinned stats request.
++
++        Returns the real-time pinned memory statistics from TensorMemoryObj.monitor.
++        """
++        stats = self.lmcache_engine.get_pinned_chunk_stats()
++        pinned_count = stats.get("pinned_count", 0)
++        pinned_bytes = stats.get("pinned_bytes", 0)
++
++        # Send response: [pinned_count (4 bytes), pinned_bytes (8 bytes)]
++        count_buf = pinned_count.to_bytes(4, "big")
++        bytes_buf = pinned_bytes.to_bytes(8, "big")
++        self.socket.send_multipart([count_buf, bytes_buf])
++
+     def __enter__(self):
+         return self
+ 
+diff --git a/lmcache/v1/lookup_client/lmcache_lookup_client_bypass.py b/lmcache/v1/lookup_client/lmcache_lookup_client_bypass.py
+index 2f6fba2..7219b26 100644
+--- a/lmcache/v1/lookup_client/lmcache_lookup_client_bypass.py
++++ b/lmcache/v1/lookup_client/lmcache_lookup_client_bypass.py
+@@ -79,7 +79,7 @@ class LMCacheBypassLookupClient(LookupClientInterface):
+                     hashes=hashes,
+                     offsets=offsets,
+                     lookup_id=lookup_id,
+-                    pin=True,
++                    pin=False,
+                     request_configs=request_configs,
+                 )
+             else:
+@@ -87,7 +87,7 @@ class LMCacheBypassLookupClient(LookupClientInterface):
+                 result = self.lmcache_engine.lookup(
+                     tokens=token_ids,
+                     lookup_id=lookup_id,
+-                    pin=True,
++                    pin=False,
+                     request_configs=request_configs,
+                 )
+ 
+diff --git a/lmcache/v1/memory_management.py b/lmcache/v1/memory_management.py
+index cd2dbc5..206517e 100644
+--- a/lmcache/v1/memory_management.py
++++ b/lmcache/v1/memory_management.py
+@@ -117,6 +117,10 @@ class MemoryObjMetadata:
+     shapes: Optional[list[torch.Size]] = None
+     dtypes: Optional[list[torch.dtype]] = None
+ 
++    # Whether this memory object was loaded via IO task prefetch
++    # Used to track which objects need special unpin handling after GPU use
++    is_io_prefetched: bool = False
++
+     def to_dict(self):
+         # Note(Kuntai): this is used for serializing MemoryObjMetadata via
+         # msgpack.
+@@ -500,8 +504,10 @@ class TensorMemoryObj(MemoryObj):
+             # if pin_count is 0, indicates that the object is pinned for the first time
+             if self.meta.pin_count == 0:
+                 TensorMemoryObj.monitor.update_pinned_memory_objs_count(1)
++                TensorMemoryObj.monitor.update_pinned_memory_bytes(self.meta.phy_size)
+ 
+             self.meta.pin_count += 1
++            logger.debug("Pinned MemoryObj at address %d, pin count: %d", self.meta.address, self.meta.pin_count)
+ 
+             # Register/update with PinMonitor for timeout tracking on every pin
+             pin_monitor = PinMonitor.GetOrCreate()
+@@ -515,6 +521,7 @@ class TensorMemoryObj(MemoryObj):
+             # if pin_count is 0, indicates that the object is unpinned
+             if self.meta.pin_count == 0:
+                 TensorMemoryObj.monitor.update_pinned_memory_objs_count(-1)
++                TensorMemoryObj.monitor.update_pinned_memory_bytes(-self.meta.phy_size)
+                 # Unregister from PinMonitor when fully unpinned
+                 pin_monitor = PinMonitor.GetOrCreate()
+                 pin_monitor.on_unpin(self)
+@@ -529,13 +536,14 @@ class TensorMemoryObj(MemoryObj):
+                     self.parent_allocator.free(self)
+ 
+             if self.meta.pin_count < 0:
+-                logger.warning(
+-                    f"Pin count of MemoryObj {self.meta.address}"
+-                    f"is negative: {self.meta.pin_count}."
+-                    "Double unpin occurred somewhere."
+-                    "Setting pin count back to 0 as a hack but please find the bug."
+-                )
++                # import traceback
++                # logger.debug(
++                #     "[DEBUG-DOUBLE-UNPIN] addr=%d pin_count=%d\n%s",
++                #     self.meta.address, self.meta.pin_count,
++                #     "".join(traceback.format_stack())
++                # )
+                 self.meta.pin_count = 0
++            logger.debug("Unpinned MemoryObj at address %d, pin count: %d", self.meta.address, self.meta.pin_count)
+             return True
+ 
+     @property
+diff --git a/lmcache/v1/storage_backend/local_cpu_backend.py b/lmcache/v1/storage_backend/local_cpu_backend.py
+index a42a900..dfb60b9 100644
+--- a/lmcache/v1/storage_backend/local_cpu_backend.py
++++ b/lmcache/v1/storage_backend/local_cpu_backend.py
+@@ -118,12 +118,17 @@ class LocalCPUBackend(AllocatorBackendInterface):
+ 
+     def contains(self, key: CacheEngineKey, pin: bool = False) -> bool:
+         with self.cpu_lock:
++            # logger.info(f"Checking existence of key in local CPU backend: {key}")
+             if key not in self.hot_cache:
++                # logger.info(f"[DEBUG] Key NOT in hot_cache: {key}")
++                # logger.info(f"[DEBUG] hot_cache keys: {list(self.hot_cache.keys())[:3]}")  # 打印前3个
+                 return False
+             if pin:
+                 self.hot_cache[key].pin()
++                logger.debug(f"Pinning key in local CPU backend: {key}, current pin count: {self.hot_cache[key].meta.pin_count}")
+                 # vllm lookup sets pin to True
+                 self.keys_in_request.append(key)
++            # logger.info(f"[DEBUG] Key in hot_cache: {key}")
+             return True
+ 
+     def touch_cache(self):
+@@ -233,6 +238,12 @@ class LocalCPUBackend(AllocatorBackendInterface):
+                 return False
+             memory_obj = self.hot_cache[key]
+             memory_obj.pin()
++            logger.debug(
++                "Pinned memory object for key %s, current pin count: %d",
++                key.chunk_hash,
++                memory_obj.meta.pin_count,
++            )
++
+             return True
+ 
+     def unpin(self, key: CacheEngineKey) -> bool:
+@@ -241,6 +252,12 @@ class LocalCPUBackend(AllocatorBackendInterface):
+                 return False
+             memory_obj = self.hot_cache[key]
+             memory_obj.unpin()
++            # log the pin count of memory object
++            logger.debug(
++                "Unpinned memory object for key %s, current pin count: %d",
++                key.chunk_hash,
++                memory_obj.meta.pin_count,
++            )
+             return True
+ 
+     def remove(self, key: CacheEngineKey, force: bool = True) -> bool:
+diff --git a/lmcache/v1/storage_backend/local_disk_backend.py b/lmcache/v1/storage_backend/local_disk_backend.py
+index 0ff8206..9e09f33 100644
+--- a/lmcache/v1/storage_backend/local_disk_backend.py
++++ b/lmcache/v1/storage_backend/local_disk_backend.py
+@@ -26,6 +26,16 @@ from lmcache.v1.storage_backend.job_executor.pq_executor import (
+ )
+ from lmcache.v1.storage_backend.local_cpu_backend import LocalCPUBackend
+ 
++try:
++    from dsched.trace.perfetto_collector import (
++        PerfettoEventCollector,
++        is_perfetto_enabled,
++    )
++except ImportError:
++    def is_perfetto_enabled():
++        return False
++    PerfettoEventCollector = None  # type: ignore
++
+ if TYPE_CHECKING:
+     # First Party
+     from lmcache.v1.cache_controller.worker import LMCacheWorker
+@@ -333,6 +343,20 @@ class LocalDiskBackend(StorageBackendInterface):
+         self.cache_policy.update_on_put(key)
+         memory_obj.ref_count_up()
+ 
++        # [PERFETTO] Record disk write submission (instant)
++        if is_perfetto_enabled():
++            _collector = PerfettoEventCollector.get_instance()
++            if _collector:
++                _collector.record_event(
++                    track_name="Disk Write Submit",
++                    name=f"write_submit chunk:{key.chunk_hash}",
++                    event_type="instant",
++                    debug_annotations={
++                        "chunk_hash": key.chunk_hash,
++                        "size": memory_obj.get_physical_size(),
++                    },
++                )
++
+         asyncio.run_coroutine_threadsafe(
+             self.disk_worker.submit_task(
+                 "put",
+@@ -471,9 +495,30 @@ class LocalDiskBackend(StorageBackendInterface):
+         self.usage += size
+         self.stats_monitor.update_local_storage_usage(self.usage)
+ 
++        # [PERFETTO] Record disk write timing
++        _write_start_ts = int(time.time() * 1_000_000) if is_perfetto_enabled() else 0
++
+         # TODO(Jiayi): need to add ref count in disk memory object
+         self.write_file(buffer, path)
+ 
++        # [PERFETTO] Record disk write as complete slice on per-thread track
++        if _write_start_ts:
++            _collector = PerfettoEventCollector.get_instance()
++            if _collector:
++                _tid = threading.get_ident()
++                _collector.record_event(
++                    track_name=f"Disk Write T-{_tid}",
++                    name=f"disk_write chunk:{key.chunk_hash}",
++                    event_type="complete",
++                    ts_us=_write_start_ts,
++                    dur_us=int(time.time() * 1_000_000) - _write_start_ts,
++                    debug_annotations={
++                        "chunk_hash": key.chunk_hash,
++                        "size": size,
++                        "thread": _tid,
++                    },
++                )
++
+         # ref count down here because there's a ref_count_up in
+         # `submit_put_task` above.
+         # Ref count down better be before `insert_key` for testing
+diff --git a/lmcache/v1/storage_backend/pd_backend.py b/lmcache/v1/storage_backend/pd_backend.py
+index eadc9c5..ef7673f 100644
+--- a/lmcache/v1/storage_backend/pd_backend.py
++++ b/lmcache/v1/storage_backend/pd_backend.py
+@@ -552,12 +552,9 @@ class PDBackend(AllocatorBackendInterface):
+ 
+         :param key: The key to remove.
+         """
+-        # TODO(Jiayi): The logic here is confusing. Ref count down
+-        # will be done after this function call in cache engine.
+         with self.data_lock:
+-            if mem_obj := self.data.get(key, None):
+-                if mem_obj.get_ref_count() == 1:
+-                    del self.data[key]
++            if mem_obj := self.data.pop(key, None):
++                mem_obj.ref_count_down()
+                 return True
+             return False
+ 
+diff --git a/lmcache/v1/storage_backend/storage_manager.py b/lmcache/v1/storage_backend/storage_manager.py
+index 2323c29..a9a4b4d 100644
+--- a/lmcache/v1/storage_backend/storage_manager.py
++++ b/lmcache/v1/storage_backend/storage_manager.py
+@@ -433,6 +433,7 @@ class StorageManager:
+             # are allocated by the allocator backend.
+             memory_obj = backend.get_blocking(key)
+             if memory_obj:
++                logger.debug(f"StorageManager.get: key {key} found in backend {backend_name}")
+                 if (
+                     backend_name not in ["LocalCPUBackend", "PDBackend"]
+                     and "LocalCPUBackend" in self.storage_backends
+@@ -807,6 +808,7 @@ class StorageManager:
+             pin_in_backend = pin if backend_name != "PDBackend" else False
+ 
+             if backend.contains(key, pin_in_backend):
++                # logger.info(f"key: {key}, backend_name{backend_name}")
+                 return backend_name
+ 
+         return None
+@@ -870,12 +872,15 @@ class StorageManager:
+         total_hit_chunks = 0
+         for backend_name, backend in self.get_active_storage_backends():
+             hit_chunks = backend.batched_contains(keys)
++            logger.debug(f"keys: {keys}")
++            logger.debug(f"backend_name: {backend_name}, hit_chunks: {hit_chunks}")
+             if hit_chunks == 0:
+                 continue
+             block_mapping[backend_name] = chunk_infos[
+                 total_hit_chunks : total_hit_chunks + hit_chunks
+             ]
+             total_hit_chunks += hit_chunks
++            logger.debug(f"backend_name: {backend_name}, total_hit_chunks: {total_hit_chunks}")
+             if total_hit_chunks == total_keys:
+                 break
+             keys = keys[hit_chunks:]
+@@ -958,6 +963,7 @@ class StorageManager:
+         for backend_name, backend in self.storage_backends.items():
+             if locations is None or backend_name in locations:
+                 for key in keys:
++                    logger.debug(f"Unpinning key {key} in backend {backend_name}")
+                     backend.unpin(key)
+ 
+     def clear(
+diff --git a/lmcache/v1/token_database.py b/lmcache/v1/token_database.py
+index fb14e24..b13fcd5 100644
+--- a/lmcache/v1/token_database.py
++++ b/lmcache/v1/token_database.py
+@@ -248,6 +248,11 @@ class ChunkedTokenDatabase(TokenDatabase):
+     ):
+         super(ChunkedTokenDatabase, self).__init__(config, metadata)
+ 
++        # Cache for pre-computed CacheEngineKeys, keyed by (req_id, chunk_idx).
++        # Populated during lookup_detailed() so that IOTaskWorker can skip
++        # _make_key_by_hash() when processing IO tasks.
++        self._key_cache: dict[tuple[str, int], CacheEngineKey] = {}
++
+         if config is not None:
+             self.chunk_size = config.chunk_size
+             self.save_unfull_chunk = config.save_unfull_chunk
+@@ -273,6 +278,29 @@ class ChunkedTokenDatabase(TokenDatabase):
+             self.chunk_size = 256
+             self.save_unfull_chunk = True
+ 
++    def cache_keys_for_request(
++        self,
++        req_id: str,
++        keys: list[CacheEngineKey],
++    ) -> None:
++        """Cache pre-computed CacheEngineKeys for a request."""
++        for chunk_idx, key in enumerate(keys):
++            self._key_cache[(req_id, chunk_idx)] = key
++
++    def get_cached_key(
++        self,
++        req_id: str,
++        chunk_idx: int,
++    ) -> Optional[CacheEngineKey]:
++        """Get a cached CacheEngineKey, or None if not cached."""
++        return self._key_cache.get((req_id, chunk_idx))
++
++    def clear_cached_keys(self, req_id: str) -> None:
++        """Clear cached keys for a finished request."""
++        to_remove = [k for k in self._key_cache if k[0] == req_id]
++        for k in to_remove:
++            del self._key_cache[k]
++
+     def _get_init_hash(self) -> int:
+         return NONE_HASH
+ 

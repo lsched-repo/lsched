@@ -1,0 +1,966 @@
+diff --git a/vllm/engine/arg_utils.py b/vllm/engine/arg_utils.py
+index 6bb794177..44f26d466 100644
+--- a/vllm/engine/arg_utils.py
++++ b/vllm/engine/arg_utils.py
+@@ -1378,6 +1378,14 @@ class EngineArgs:
+             disable_hybrid_kv_cache_manager,
+             async_scheduling=self.async_scheduling,
+         )
++        if (self.async_scheduling
++                and self.scheduler_cls
++                and self.scheduler_cls
++                != "vllm.v1.core.sched.scheduler.Scheduler"):
++            # SchedulerConfig overrides scheduler_cls to AsyncScheduler when
++            # async_scheduling=True. Restore custom scheduler classes to allow
++            # async outputs with a user-defined scheduler (e.g., dsched).
++            scheduler_config.scheduler_cls = self.scheduler_cls
+ 
+         if not model_config.is_multimodal_model and self.default_mm_loras:
+             raise ValueError(
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+index 209fc2a44..e9a256c53 100644
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -164,3 +164,6 @@ class SchedulerOutput:
+ 
+     # KV Cache Connector metadata.
+     kv_connector_metadata: Optional[KVConnectorMetadata] = None
++
++    # Whether this is a recompute task (from io_to_compute conversion)
++    is_recompute: bool = False
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 2b2cd63c2..a2c9c63e1 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -5,8 +5,9 @@ from __future__ import annotations
+ 
+ import itertools
+ import time
+-from collections import defaultdict
++from collections import defaultdict, deque
+ from collections.abc import Iterable
++from dataclasses import dataclass, field
+ from typing import Any, Optional, Union
+ 
+ from vllm.config import VllmConfig
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index e889f7804..3f18935eb 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -142,6 +142,13 @@ class SingleTypeKVCacheManager(ABC):
+         num_cached_blocks = self.num_cached_block[request.request_id]
+         num_full_blocks = num_tokens // self.block_size
+ 
++        # num_cached_block should be monotonic. If caller passes a smaller
++        # num_tokens due to temporary scheduling/accounting mismatch, do not
++        # regress num_cached_block; otherwise a later cache attempt can revisit
++        # already-hashed blocks and trigger an assertion in block_pool.
++        if num_full_blocks <= num_cached_blocks:
++            return
++
+         self.block_pool.cache_full_blocks(
+             request=request,
+             blocks=self.req_to_blocks[request.request_id],
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index a43042a55..fe5f47055 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -10,13 +10,20 @@ from collections import deque
+ from collections.abc import Generator
+ from concurrent.futures import Future
+ from contextlib import ExitStack, contextmanager
++from dataclasses import dataclass, field
+ from inspect import isclass, signature
+ from logging import DEBUG
+-from typing import Any, Callable, Optional, TypeVar, Union
++from typing import Any, Callable, Optional, Tuple, TypeVar, Union
+ 
+ import msgspec
+ import zmq
+ 
++from dsched.trace.perfetto_collector import (
++    record_request_arrival, flush_and_finalize,
++    record_step_both_start, record_step_both_end, record_compute_task_submit,
++    record_compute_harvest_start, record_compute_harvest_end)
++
++
+ from vllm.config import ParallelConfig, VllmConfig
+ from vllm.distributed import stateless_destroy_torch_distributed_process_group
+ from vllm.logger import init_logger
+@@ -134,6 +141,36 @@ class EngineCore:
+             self.model_executor.init_kv_output_aggregator(
+                 self.scheduler.connector.get_finished_count())  # type: ignore
+ 
++        # =========================================================================
++        # dsched direct IO: Pass message queues to scheduler for direct IO submission
++        # This allows DSchedVLLMAdapter to enqueue IOTask directly to worker,
++        # bypassing vLLM's scheduler submission logic.
++        # =========================================================================
++        io_manager = getattr(self.model_executor, 'io_manager', None)
++        if (io_manager is not None and
++                hasattr(self.scheduler, 'set_io_task_mq')):
++            io_task_mq = io_manager.io_task_mq
++            io_task_result_mqs = io_manager.io_task_result_mqs
++            if io_task_mq is not None and io_task_result_mqs:
++                logger.debug("[DSCHED-IO] EngineCore: Passing message queues "
++                            "to scheduler (%d result MQs)",
++                            len(io_task_result_mqs))
++                self.scheduler.set_io_task_mq(io_task_mq)
++                if hasattr(self.scheduler, 'set_io_task_result_mqs'):
++                    self.scheduler.set_io_task_result_mqs(io_task_result_mqs)
++                elif hasattr(self.scheduler, 'set_io_task_result_mq'):
++                    # Backward compatible: pass rank 0 only
++                    self.scheduler.set_io_task_result_mq(
++                        io_task_result_mqs.get(0))
++                logger.debug("[DSCHED-IO] EngineCore: Message queues configured "
++                            "for direct IO submission")
++            else:
++                logger.debug("[DSCHED-IO] EngineCore: Message queues are None, "
++                            "direct IO not available")
++        else:
++            logger.debug("[DSCHED-IO] EngineCore: Direct IO submission not configured "
++                        "(scheduler or executor missing io_manager)")
++
+         self.mm_registry = mm_registry = MULTIMODAL_REGISTRY
+         self.mm_receiver_cache = engine_receiver_cache_from_config(
+             vllm_config, mm_registry)
+@@ -143,6 +180,12 @@ class EngineCore:
+         # schedule and execute batches, and is required by pipeline parallelism
+         # to eliminate pipeline bubbles.
+         self.batch_queue_size = self.model_executor.max_concurrent_batches
++
++        # Force batch_queue for dsched scheduler (requires batch_queue for step_with_both_io_compute)
++        if hasattr(self.scheduler, 'decide_both') and self.batch_queue_size <= 1:
++            logger.info("Forcing batch_queue_size=2 for dsched scheduler")
++            self.batch_queue_size = 2
++
+         self.batch_queue: Optional[deque[tuple[Future[ModelRunnerOutput],
+                                                SchedulerOutput]]] = None
+         if self.batch_queue_size > 1:
+@@ -150,6 +193,12 @@ class EngineCore:
+                         self.batch_queue_size)
+             self.batch_queue = deque(maxlen=self.batch_queue_size)
+ 
++        # Step counter for tracing
++        self._step_id = 0
++        self._log_step_time = (
++            os.environ.get("DSCHED_LOG_STEP_TIME", "0") == "1"
++        )
++
+         self.request_block_hasher: Optional[Callable[[Request],
+                                                      list[BlockHash]]] = None
+         if (self.vllm_config.cache_config.enable_prefix_caching
+@@ -163,8 +212,15 @@ class EngineCore:
+             self.request_block_hasher = get_request_block_hasher(
+                 block_size, caching_hash_fn)
+ 
+-        self.step_fn = (self.step if self.batch_queue is None else
+-                        self.step_with_batch_queue)
++        # Select step function based on batch_queue and scheduler type
++        if self.batch_queue is None:
++            self.step_fn = self.step
++        elif hasattr(self.scheduler, 'decide_both'):
++            # DSchedVLLMAdapter: use unified IO+Compute step
++            self.step_fn = self.step_with_both_io_compute
++            logger.info("Using step_with_both_io_compute (dsched)")
++        else:
++            self.step_fn = self.step_with_batch_queue
+ 
+     def _initialize_kv_caches(
+             self, vllm_config: VllmConfig) -> tuple[int, int, KVCacheConfig]:
+@@ -220,6 +276,13 @@ class EngineCore:
+         `request_wave`: indicate which wave of requests this is expected to
+         belong to in DP case
+         """
++        # [PERFETTO] Record request arrival
++        record_request_arrival(
++            event_id=id(request),
++            request_id=request.request_id,
++            num_tokens=request.num_prompt_tokens,
++        )
++
+         # Validate the request_id type.
+         if not isinstance(request.request_id, str):
+             raise TypeError(
+@@ -297,6 +360,159 @@ class EngineCore:
+             if draft_token_ids is not None:
+                 self.scheduler.update_draft_token_ids(draft_token_ids)
+ 
++    def step_with_both_io_compute(
++            self) -> tuple[Optional[dict[int, EngineCoreOutputs]], bool]:
++        """Unified IO+Compute step using dsched policy.
++
++        Both IO and Compute are submitted directly:
++        - IO: directly to executor via submit_io_direct()
++        - Compute: directly to batch_queue via execute_model()
++        """
++        self._step_id += 1
++        _step_id = self._step_id
++        if self._log_step_time:
++            _t0 = time.perf_counter()
++
++        _io_submitted = False
++        _compute_submitted = False
++
++        batch_queue = self.batch_queue
++        assert batch_queue is not None
++
++        # [PERFETTO] Record step start
++        # if _perfetto_enabled:
++        #     record_step_both_start(
++        #         step_id=_step_id,
++        #         has_requests=self.scheduler.has_requests(),
++        #         batch_queue_len=len(batch_queue) if batch_queue else 0,
++        #     )
++
++        # Early exit if no requests and no pending batches
++        if not self.scheduler.has_requests() and not batch_queue:
++            # [PERFETTO] Record end before early return
++            # if _perfetto_enabled:
++            #     record_step_both_end(
++            #         step_id=_step_id,
++            #         io_submitted=False,
++            #         compute_submitted=False,
++            #         model_executed=False,
++            #     )
++            return None, False
++
++        # ===== Phase 1: Poll IO Completions =====
++        # Also poll dsched-specific IO completions to sync dsched state
++        if self._log_step_time:
++            _t_poll0 = time.perf_counter()
++        if hasattr(self.scheduler, 'poll_dsched_io_completions'):
++            self.scheduler.poll_dsched_io_completions()
++        if self._log_step_time:
++            _t_poll1 = time.perf_counter()
++
++        # ===== Phase 2: Non-blocking Harvest =====
++        # Harvest completed batch BEFORE decision-making so that:
++        # 1. decide_both() sees up-to-date scheduler state
++        # 2. batch_queue has room for new compute submissions
++        engine_core_outputs = None
++        _harvested = False
++        if batch_queue and batch_queue[-1][0].done():
++            record_compute_harvest_start(step_id=_step_id)
++
++            future, scheduler_output = batch_queue.pop()
++            self.scheduler.clear_gpu_batch()  # 清除 GPU batch 状态
++            model_output = future.result()
++            engine_core_outputs = self.scheduler.update_from_output(
++                scheduler_output, model_output)
++            _harvested = True
++
++            record_compute_harvest_end(
++                step_id=_step_id,
++                num_scheduled_tokens=scheduler_output.total_num_scheduled_tokens,
++            )
++        if self._log_step_time:
++            _t_harvest1 = time.perf_counter()
++
++        # ===== Phase 3: Unified Policy Decision =====
++        io_pick, token_picks, ctx = self.scheduler.decide_both()
++        if self._log_step_time:
++            _t_decide1 = time.perf_counter()
++
++        if ctx is None:
++            # Policy not available, no-op
++            logger.warning("[STEP-BOTH] Policy not available")
++            return engine_core_outputs, _harvested
++
++        model_executed = False
++
++        # ===== Phase 4: Direct IO Submission =====
++        if io_pick is not None:
++            task_id = self.scheduler.submit_io_direct(io_pick)
++            if task_id:
++                _io_submitted = True
++                pass
++        if self._log_step_time:
++            _t_io1 = time.perf_counter()
++
++        # ===== Phase 5: Direct Compute Submission to batch_queue =====
++        if self._log_step_time:
++            _t_build0 = time.perf_counter()
++            _t_build1 = _t_build0
++            _t_model_submit1 = _t_build0
++        if token_picks and len(token_picks) > 0:
++            # Check batch_queue capacity
++            if len(batch_queue) < self.batch_queue_size:
++                scheduler_output = self.scheduler.build_scheduler_output_from_picks(
++                    token_picks, ctx)
++                if self._log_step_time:
++                    _t_build1 = time.perf_counter()
++
++                if scheduler_output.total_num_scheduled_tokens > 0:
++                    # Submit directly to batch_queue (no pending queue)
++                    future = self.model_executor.execute_model(
++                        scheduler_output, non_block=True)
++                    batch_queue.appendleft((future, scheduler_output))
++                    self.scheduler.record_gpu_batch(token_picks)  # 记录 GPU batch 提交
++                    model_executed = True
++                    _compute_submitted = True
++                    if self._log_step_time:
++                        _t_model_submit1 = time.perf_counter()
++
++                    # [PERFETTO] Record compute task submission
++                    record_compute_task_submit(
++                        step_id=_step_id,
++                        total_tokens=scheduler_output.total_num_scheduled_tokens,
++                        num_new_reqs=len(scheduler_output.scheduled_new_reqs),
++                        num_cached_reqs=scheduler_output.scheduled_cached_reqs.num_reqs,
++                        req_ids=[tp["req_id"] for tp in token_picks],
++                        token_picks=token_picks,
++                        batch_queue_len=len(batch_queue),
++                        batch_queue_size=self.batch_queue_size,
++                    )
++
++            else:
++                pass
++
++        # ===== Phase 6: Return =====
++        if self._log_step_time:
++            _t_end = time.perf_counter()
++            _dt_us = (_t_end - _t0) * 1e6
++            _dt_poll = (_t_poll1 - _t_poll0) * 1e6
++            _dt_harvest = (_t_harvest1 - _t_poll1) * 1e6
++            _dt_decide = (_t_decide1 - _t_harvest1) * 1e6
++            _dt_io = (_t_io1 - _t_decide1) * 1e6
++            _dt_build = (_t_build1 - _t_build0) * 1e6
++            _dt_model_submit = (_t_model_submit1 - _t_build1) * 1e6
++            logger.info(
++                "[STEP-BOTH] #%d took %.1f us "
++                "(poll=%.1f harvest=%.1f decide=%.1f io_submit=%.1f "
++                "build_output=%.1f model_submit=%.1f) "
++                "(harvest=%s io=%s compute=%s)",
++                _step_id, _dt_us,
++                _dt_poll, _dt_harvest, _dt_decide, _dt_io,
++                _dt_build, _dt_model_submit,
++                _harvested, _io_submitted, _compute_submitted)
++
++        return engine_core_outputs, (model_executed or _harvested)
++
+     def step_with_batch_queue(
+             self) -> tuple[Optional[dict[int, EngineCoreOutputs]], bool]:
+         """Schedule and execute batches with the batch queue.
+@@ -352,6 +568,8 @@ class EngineCore:
+         return engine_core_outputs, model_executed
+ 
+     def shutdown(self):
++        # [PERFETTO] Flush trace before shutdown
++        flush_and_finalize()
+         self.structured_output_manager.clear_backend()
+         if self.model_executor:
+             self.model_executor.shutdown()
+diff --git a/vllm/v1/executor/multiproc_executor.py b/vllm/v1/executor/multiproc_executor.py
+index ef90af263..b77b13d77 100644
+--- a/vllm/v1/executor/multiproc_executor.py
++++ b/vllm/v1/executor/multiproc_executor.py
+@@ -21,11 +21,16 @@ from typing import Any, Callable, Optional, Union, cast
+ 
+ import cloudpickle
+ import torch
++from dsched.dsched_vllm.io_task_mq import IOWorkerManager
++from dsched.trace.perfetto_collector import (
++    record_io_start, record_io_end, flush_and_finalize,
++    record_worker_phase_start, record_worker_phase_end)
+ 
+ import vllm.envs as envs
+ from vllm.config import VllmConfig
+ from vllm.distributed import (destroy_distributed_environment,
+                               destroy_model_parallel)
++from vllm.distributed.utils import sched_yield
+ from vllm.distributed.device_communicators.shm_broadcast import (Handle,
+                                                                  MessageQueue)
+ from vllm.distributed.parallel_state import (get_dp_group, get_ep_group,
+@@ -84,6 +89,30 @@ class MultiprocExecutor(Executor):
+                                              max_chunk_bytes=max_chunk_bytes)
+         scheduler_output_handle = self.rpc_broadcast_mq.export_handle()
+ 
++        # Initialize IO Task Manager for loading KV cache chunks from SSD to CPU
++        # Uses IOWorkerManager to encapsulate all IO-related logic
++        self.io_manager: Optional[IOWorkerManager] = None
++        io_task_handle: Optional[Handle] = None
++
++        logger.debug("[IO-TASK] MultiprocExecutor._init_executor: "
++                    "kv_transfer_config=%s",
++                    self.vllm_config.kv_transfer_config is not None)
++
++        if self.vllm_config.kv_transfer_config is not None:
++            logger.debug("[IO-TASK] MultiprocExecutor._init_executor: "
++                        "Creating IOWorkerManager...")
++            self.io_manager = IOWorkerManager()
++            io_task_handle = self.io_manager.init_executor_side(
++                world_size=self.world_size,
++                max_chunk_bytes=1024 * 1024,  # 1MB for IO tasks
++                max_chunks=512,  # Increased from 64 to reduce ring buffer blocking
++            )
++            logger.debug("[IO-TASK] MultiprocExecutor._init_executor: "
++                        "IOWorkerManager initialized and handle exported")
++        else:
++            logger.debug("[IO-TASK] MultiprocExecutor._init_executor: "
++                        "Skipping IOWorkerManager creation (no kv_transfer_config)")
++
+         # Create workers
+         context = get_mp_context()
+         shared_worker_lock = context.Lock()
+@@ -99,11 +128,20 @@ class MultiprocExecutor(Executor):
+                         distributed_init_method=distributed_init_method,
+                         input_shm_handle=scheduler_output_handle,
+                         shared_worker_lock=shared_worker_lock,
++                        io_task_handle=io_task_handle,
+                     ))
+ 
+             # Workers must be created before wait_for_ready to avoid
+             # deadlock, since worker.init_device() does a device sync.
+-            self.workers = WorkerProc.wait_for_ready(unready_workers)
++            self.workers, io_task_result_handles = WorkerProc.wait_for_ready(
++                unready_workers)
++
++            # Set up IO Task Result MQs from all workers' handles
++            if io_task_result_handles and self.io_manager is not None:
++                self.io_manager.set_result_mqs_from_handles(
++                    io_task_result_handles)
++                logger.debug("IO Task Result MQs set for %d ranks",
++                            len(io_task_result_handles))
+ 
+             # Ensure message queues are ready. Will deadlock if re-ordered
+             # Must be kept consistent with the WorkerProc.
+@@ -111,6 +149,11 @@ class MultiprocExecutor(Executor):
+             for w in self.workers:
+                 w.worker_response_mq.wait_until_ready()
+ 
++            # Wait for IO Manager MQs to be ready
++            if self.io_manager is not None:
++                self.io_manager.wait_until_ready()
++                logger.debug("IOWorkerManager MQs ready")
++
+             self.start_worker_monitor()
+             success = True
+         finally:
+@@ -330,6 +373,10 @@ class MultiprocExecutor(Executor):
+     def max_concurrent_batches(self) -> int:
+         if self.scheduler_config.async_scheduling:
+             return 2
++        # Check if custom scheduler needs batch queue (e.g., dsched)
++        scheduler_cls = self.scheduler_config.scheduler_cls
++        if isinstance(scheduler_cls, str) and "dsched" in scheduler_cls.lower():
++            return 2
+         return self.parallel_config.pipeline_parallel_size
+ 
+     def _get_output_rank(self) -> int:
+@@ -386,8 +433,10 @@ class WorkerProc:
+         distributed_init_method: str,
+         input_shm_handle: Handle,
+         shared_worker_lock: LockType,
++        io_task_handle: Optional[Handle] = None,
+     ):
+         self.rank = rank
++        self.vllm_config = vllm_config
+         wrapper = WorkerWrapperBase(vllm_config=vllm_config, rpc_rank=rank)
+         # TODO: move `init_worker` to executor level as a collective rpc call
+         all_kwargs: list[dict] = [
+@@ -426,6 +475,16 @@ class WorkerProc:
+         self.mm_receiver_cache = worker_receiver_cache_from_config(
+             vllm_config, MULTIMODAL_REGISTRY, shared_worker_lock)
+ 
++        # Initialize IO Worker Manager for loading KV cache chunks (all ranks)
++        self.io_manager: Optional[IOWorkerManager] = None
++        if io_task_handle is not None:
++            self.io_manager = IOWorkerManager()
++            self.io_manager.init_worker_side(
++                io_task_handle, rank,
++                create_result_mq=True,  # All ranks send IO results
++            )
++            logger.info("IOWorkerManager initialized for worker rank %d", rank)
++
+         # Initialize device
+         self.worker.init_device()
+ 
+@@ -436,6 +495,11 @@ class WorkerProc:
+         # Load model
+         self.worker.load_model()
+ 
++        # NOTE: Do NOT start IO worker thread here!
++        # It must be started AFTER wait_until_ready() is called in worker_main()
++        # to match the pattern used by worker_busy_loop for rpc_broadcast_mq.
++        # See start_io_worker() method which is called from worker_main().
++
+     @staticmethod
+     def make_worker_process(
+         vllm_config: VllmConfig,
+@@ -444,6 +508,7 @@ class WorkerProc:
+         distributed_init_method: str,
+         input_shm_handle,  # Receive SchedulerOutput
+         shared_worker_lock: LockType,
++        io_task_handle: Optional[Handle] = None,
+     ) -> UnreadyWorkerProcHandle:
+         context = get_mp_context()
+         # (reader, writer)
+@@ -461,6 +526,7 @@ class WorkerProc:
+             "ready_pipe": (reader, writer),
+             "death_pipe": death_reader,
+             "shared_worker_lock": shared_worker_lock,
++            "io_task_handle": io_task_handle,
+         }
+         # Run EngineCore busy loop in background process.
+         proc = context.Process(target=WorkerProc.worker_main,
+@@ -477,8 +543,13 @@ class WorkerProc:
+     @staticmethod
+     def wait_for_ready(
+         unready_proc_handles: list[UnreadyWorkerProcHandle]
+-    ) -> list[WorkerProcHandle]:
++    ) -> tuple[list[WorkerProcHandle], dict[int, Handle]]:
++        """Wait for all workers to be ready.
+ 
++        Returns:
++            Tuple of (list of WorkerProcHandle,
++                      dict of rank -> IO Task Result MQ handle)
++        """
+         e = Exception("WorkerProc initialization failed due to "
+                       "an exception in a background process. "
+                       "See stack trace for root cause.")
+@@ -486,6 +557,8 @@ class WorkerProc:
+         pipes = {handle.ready_pipe: handle for handle in unready_proc_handles}
+         ready_proc_handles: list[Optional[WorkerProcHandle]] = (
+             [None] * len(unready_proc_handles))
++        io_task_result_handles: dict[int, Handle] = {}
++
+         while pipes:
+             ready = multiprocessing.connection.wait(pipes.keys())
+             for pipe in ready:
+@@ -504,6 +577,13 @@ class WorkerProc:
+                         WorkerProcHandle.from_unready_handle(
+                             unready_proc_handle, worker_response_mq))
+ 
++                    # Extract IO Task Result MQ handle (from all ranks)
++                    if "io_task_result_handle" in response:
++                        io_task_result_handles[unready_proc_handle.rank] = (
++                            response["io_task_result_handle"])
++                        logger.info("Received IO Task Result MQ handle from "
++                                    "worker rank %d", unready_proc_handle.rank)
++
+                 except EOFError:
+                     e.__suppress_context__ = True
+                     raise e from None
+@@ -512,9 +592,14 @@ class WorkerProc:
+                     # Close connection.
+                     pipe.close()
+ 
+-        return cast(list[WorkerProcHandle], ready_proc_handles)
++        return cast(list[WorkerProcHandle], ready_proc_handles), io_task_result_handles
+ 
+     def shutdown(self):
++        # Stop IO worker manager first
++        if self.io_manager is not None:
++            self.io_manager.shutdown()
++            self.io_manager = None
++
+         self.worker.shutdown()
+         self.rpc_broadcast_mq = None
+         self.worker_response_mq = None
+@@ -541,6 +626,10 @@ class WorkerProc:
+         signal.signal(signal.SIGTERM, signal_handler)
+         signal.signal(signal.SIGINT, signal_handler)
+ 
++        # [PERFETTO] Register atexit handler for trace flushing
++        import atexit
++        atexit.register(flush_and_finalize)
++
+         worker = None
+         # tuple[Connection, Connection]
+         reader, ready_writer = kwargs.pop("ready_pipe")
+@@ -571,20 +660,36 @@ class WorkerProc:
+             worker = WorkerProc(*args, **kwargs)
+ 
+             # Send READY once we know everything is loaded
+-            ready_writer.send({
+-                "status":
+-                WorkerProc.READY_STR,
+-                "handle":
+-                worker.worker_response_mq.export_handle(),
+-            })
++            # Include IO Task Result MQ handle if available (only rank 0)
++            ready_response = {
++                "status": WorkerProc.READY_STR,
++                "handle": worker.worker_response_mq.export_handle(),
++            }
++            # Export IO Task Result MQ handle (from IOWorkerManager)
++            if worker.io_manager is not None and worker.io_manager.io_task_result_mq is not None:
++                ready_response["io_task_result_handle"] = \
++                    worker.io_manager.io_task_result_mq.export_handle()
++            ready_writer.send(ready_response)
+ 
+             # Ensure message queues are ready. Will deadlock if re-ordered.
+             # Must be kept consistent with the Executor
+             worker.rpc_broadcast_mq.wait_until_ready()
+             worker.worker_response_mq.wait_until_ready()
++
++            # Wait for IO Worker Manager MQs to be ready (all ranks)
++            if worker.io_manager is not None:
++                worker.io_manager.wait_until_ready()
++                logger.info("IOWorkerManager MQs ready in worker rank %d", worker.rank)
++
+             ready_writer.close()
+             ready_writer = None
+ 
++            # Start IO worker thread AFTER all MQs are ready
++            # This matches the pattern of worker_busy_loop which also
++            # starts after wait_until_ready() is complete
++            if worker.io_manager is not None:
++                worker.io_manager.start_worker()
++
+             worker.worker_busy_loop(cancel=shutdown_event)
+ 
+         except Exception:
+@@ -651,19 +756,31 @@ class WorkerProc:
+ 
+     def worker_busy_loop(self, cancel: Optional[threading.Event] = None):
+         """Main busy loop for Multiprocessing Workers"""
++        _step_id = 0
+         while True:
++            _step_id += 1
++
++            # [PERFETTO] Phase: dequeue
++            # if _perfetto_enabled:
++            #     record_worker_phase_start(_step_id, "dequeue")
+             method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
+                 cancel=cancel, indefinite=True)
++            # if _perfetto_enabled:
++            #     record_worker_phase_end(_step_id, "dequeue")
++
+             try:
++                # [PERFETTO] Phase: prep
+                 if isinstance(method, str):
+                     func = getattr(self.worker, method)
+                 elif isinstance(method, bytes):
+                     func = partial(cloudpickle.loads(method), self.worker)
+                 # retrieve from shm cache if available
+-                if self.mm_receiver_cache is not None \
+-                    and func.__name__ == "execute_model":
++                is_execute_model = func.__name__ == "execute_model"
++                if self.mm_receiver_cache is not None and is_execute_model:
+                     get_and_update_mm_cache(self.mm_receiver_cache, args)
++
+                 output = func(*args, **kwargs)
++
+             except Exception as e:
+                 # Notes have been introduced in python 3.11
+                 if hasattr(e, "add_note"):
+@@ -674,9 +791,12 @@ class WorkerProc:
+                 if output_rank is None or self.rank == output_rank:
+                     self.handle_output(e)
+                 continue
+-
++            # if _perfetto_enabled:
++            #     record_worker_phase_start(_step_id, "handle_output")
+             if output_rank is None or self.rank == output_rank:
+                 self.handle_output(output)
++            # if _perfetto_enabled:
++            #     record_worker_phase_end(_step_id, "handle_output")
+ 
+     @staticmethod
+     def setup_proc_title_and_log_prefix(enable_ep: bool) -> None:
+diff --git a/vllm/v1/sample/ops/penalties.py b/vllm/v1/sample/ops/penalties.py
+index 5d54f6679..582c01381 100644
+--- a/vllm/v1/sample/ops/penalties.py
++++ b/vllm/v1/sample/ops/penalties.py
+@@ -31,8 +31,13 @@ def _convert_to_tensors(output_token_ids: list[list[int]], vocab_size: int,
+     """
+     Convert the different list data structures to tensors.
+     """
++    # Filter out placeholder token IDs (-1) from async scheduling.
++    # In async scheduling, output_token_ids may contain -1 placeholders
++    # for tokens that haven't been sampled yet. These would cause
++    # scatter_add_ to crash with index out of bounds.
++    filtered = [[t for t in ids if t >= 0] for ids in output_token_ids]
+     output_tokens_tensor = make_tensor_with_pad(
+-        output_token_ids,
++        filtered,
+         # Use the value of vocab_size as a pad since we don't have a
+         # token_id of this value.
+         pad=vocab_size,
+diff --git a/vllm/v1/worker/gpu_input_batch.py b/vllm/v1/worker/gpu_input_batch.py
+index 67fb9864b..f406f3be8 100644
+--- a/vllm/v1/worker/gpu_input_batch.py
++++ b/vllm/v1/worker/gpu_input_batch.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ # Datastructures defining a GPU input batch
+ 
++import logging
+ from dataclasses import dataclass
+ from typing import Optional, cast
+ 
+@@ -24,6 +25,8 @@ from vllm.v1.spec_decode.utils import is_spec_decode_unsupported
+ from vllm.v1.utils import copy_slice
+ from vllm.v1.worker.block_table import MultiGroupBlockTable
+ 
++logger = logging.getLogger(__name__)
++
+ 
+ @dataclass
+ class CachedRequestState:
+@@ -311,6 +314,14 @@ class InputBatch:
+         self,
+         request: "CachedRequestState",
+     ) -> int:
++        # Guard against duplicate add (can happen with async batch queue)
++        if request.req_id in self.req_id_to_index:
++            logger.warning(
++                "Request %s already in batch at index %d, skipping duplicate "
++                "add", request.req_id, self.req_id_to_index[request.req_id]
++            )
++            return self.req_id_to_index[request.req_id]
++
+         req_index = self._register_add_request(request)
+ 
+         req_id = request.req_id
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index a438c7777..28c449aab 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -17,6 +17,11 @@ import torch.nn as nn
+ from tqdm import tqdm
+ from typing_extensions import TypeAlias
+ 
++from dsched.trace.perfetto_collector import (
++    record_compute_with_context,
++    record_worker_phase_start, record_worker_phase_end)
++
++
+ import vllm.envs as envs
+ from vllm.attention import Attention, AttentionType
+ from vllm.attention.backends.abstract import AttentionBackend
+@@ -298,6 +303,9 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         self.requests: dict[str, CachedRequestState] = {}
+         self.comm_stream = torch.cuda.Stream()
+ 
++        # Auto-increment ID for execute_model tracing
++        self._execute_model_id = 0
++
+         # Input Batch
+         # NOTE(Chen): Ideally, we should initialize the input batch inside
+         # `initialize_kv_cache` based on the kv cache config. However, as in
+@@ -565,6 +573,10 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+             self.input_batch.remove_request(req_id)
+ 
+         reqs_to_add: list[CachedRequestState] = []
++        # Track existing requests to avoid duplicate adds (can happen with
++        # async batch queue when same request is sent as NEW multiple times)
++        existing_req_ids = set(self.input_batch.req_id_to_index.keys())
++
+         # Add new requests to the cached states.
+         for new_req_data in scheduler_output.scheduled_new_reqs:
+             req_id = new_req_data.req_id
+@@ -606,7 +618,14 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+             if self.uses_mrope:
+                 self._init_mrope_positions(req_state)
+ 
+-            reqs_to_add.append(req_state)
++            # Check if request is already in batch (async batch queue race)
++            if req_id not in existing_req_ids:
++                reqs_to_add.append(req_state)
++            else:
++                logger.warning(
++                    "Request %s already in batch (async batch queue race), "
++                    "skipping add", req_id
++                )
+ 
+         # Update the states of the running/resumed requests.
+         is_last_rank = get_pp_group().is_last_rank
+@@ -854,6 +873,17 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         max_flattened_index = -1
+         for req_id, cur_index in self.input_batch.req_id_to_index.items():
+             if (prev_index := prev_req_id_to_index.get(req_id)) is not None:
++                # Compute per-request scheduled token count to distinguish
++                # prefill chunks from decode requests. Only decode requests
++                # (1 token) need prev_sampled_token_ids scattered in;
++                # prefill chunks already have correct tokens from CPU copy.
++                num_req_tokens = cu_num_tokens[cur_index].item()
++                if cur_index > 0:
++                    num_req_tokens -= cu_num_tokens[cur_index - 1].item()
++                if num_req_tokens != 1:
++                    # Prefill chunk: skip scatter, input_ids_cpu has the
++                    # correct prefill tokens already.
++                    continue
+                 prev_common_req_indices.append(prev_index)
+                 # We need to compute the flattened input_ids index of the
+                 # last token in each common request.
+@@ -1035,6 +1065,8 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         self.input_batch.block_table.commit_slot_mapping(
+             total_num_scheduled_tokens)
+ 
++        # DEBUG-BATCH logging removed to reduce overhead
++
+         # Prepare the attention metadata.
+         self.query_start_loc.np[0] = 0
+         self.query_start_loc.np[1:num_reqs + 1] = cu_num_tokens
+@@ -2233,6 +2265,13 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         scheduler_output: "SchedulerOutput",
+         intermediate_tensors: Optional[IntermediateTensors] = None,
+     ) -> Union[ModelRunnerOutput, AsyncModelRunnerOutput, IntermediateTensors]:
++        self._execute_model_id += 1
++        _exec_id = self._execute_model_id
++        _exec_num_tokens = scheduler_output.total_num_scheduled_tokens
++
++        # [PERFETTO] Phase: preprocess
++        # if _perfetto_enabled:
++        #     record_worker_phase_start(_exec_id, "preprocess")
+         with record_function_or_nullcontext("Preprocess"):
+             with self.synchronize_input_prep():
+                 # Update persistent batch states.
+@@ -2277,6 +2316,10 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+             cudagraph_runtime_mode, batch_descriptor = \
+                 self.cudagraph_dispatcher.dispatch(batch_descriptor)
+ 
++        # [PERFETTO] Phase: preprocess end
++        # if _perfetto_enabled:
++        #     record_worker_phase_end(_exec_id, "preprocess")
++
+         # This is currently to get around the assert in the DPMetadata
+         # where it wants `num_tokens_across_dp` to align with `num_tokens`
+         if ubatch_slices is not None:
+@@ -2295,6 +2338,17 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         ), record_function_or_nullcontext("Forward"),
+               self.maybe_get_kv_connector_output(scheduler_output) as
+               kv_connector_output):
++            # [PERFETTO] Record compute start (function checks internally if enabled)
++            record_compute_with_context(
++                event_id=_exec_id,
++                num_input_tokens=num_input_tokens,
++                scheduled_tokens=_exec_num_tokens,
++                is_recompute=scheduler_output.is_recompute,
++                num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
++                requests=self.requests,
++                phase="begin",
++            )
++
+             model_output = self.model(
+                 input_ids=input_ids,
+                 positions=positions,
+@@ -2303,6 +2357,21 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+                 **model_kwargs,
+             )
+ 
++            # [PERFETTO] Record compute end (function checks internally if enabled)
++            record_compute_with_context(
++                event_id=_exec_id,
++                num_input_tokens=num_input_tokens,
++                scheduled_tokens=_exec_num_tokens,
++                is_recompute=scheduler_output.is_recompute,
++                num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
++                requests=self.requests,
++                phase="end",
++                sync_cuda=True,
++            )
++
++        # [PERFETTO] Phase: postprocess
++        # if _perfetto_enabled:
++        #     record_worker_phase_start(_exec_id, "postprocess")
+         with record_function_or_nullcontext("Postprocess"):
+             if self.use_aux_hidden_state_outputs:
+                 # True when EAGLE 3 is used.
+@@ -2363,8 +2432,17 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+                 apply_grammar_bitmask(scheduler_output, self.input_batch,
+                                       logits, self.device)
+ 
++        # [PERFETTO] Phase: postprocess end
++        # if _perfetto_enabled:
++        #     record_worker_phase_end(_exec_id, "postprocess")
++
++        # [PERFETTO] Phase: sample
++        # if _perfetto_enabled:
++        #     record_worker_phase_start(_exec_id, "sample")
+         with record_function_or_nullcontext("Sample"):
+             sampler_output = self._sample(logits, spec_decode_metadata)
++        # if _perfetto_enabled:
++        #     record_worker_phase_end(_exec_id, "sample")
+ 
+         def propose_draft_token_ids(sampled_token_ids):
+             assert spec_decode_common_attn_metadata is not None
+@@ -2401,6 +2479,9 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+             # as inputs, and does not need to wait for bookkeeping to finish.
+             propose_draft_token_ids(sampler_output.sampled_token_ids)
+ 
++        # [PERFETTO] Phase: bookkeep
++        # if _perfetto_enabled:
++        #     record_worker_phase_start(_exec_id, "bookkeep")
+         with record_function_or_nullcontext("Bookkeep"):
+             (
+                 num_nans_in_logits,
+@@ -2422,6 +2503,8 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+ 
+         with record_function_or_nullcontext("EPLB"):
+             self.eplb_step()
++        # if _perfetto_enabled:
++        #     record_worker_phase_end(_exec_id, "bookkeep")
+ 
+         output = ModelRunnerOutput(
+             req_ids=req_ids_output_copy,
+diff --git a/vllm/v1/worker/kv_connector_model_runner_mixin.py b/vllm/v1/worker/kv_connector_model_runner_mixin.py
+index 7eaff924e..e6c9f57bb 100644
+--- a/vllm/v1/worker/kv_connector_model_runner_mixin.py
++++ b/vllm/v1/worker/kv_connector_model_runner_mixin.py
+@@ -32,18 +32,22 @@ class KVConnectorModelRunnerMixin:
+     @staticmethod
+     def maybe_setup_kv_connector(scheduler_output: "SchedulerOutput"):
+         # Update KVConnector with the KVConnector metadata forward().
+-        if has_kv_transfer_group():
+-            kv_connector = get_kv_transfer_group()
+-            assert isinstance(kv_connector, KVConnectorBase)
+-            assert scheduler_output.kv_connector_metadata is not None
+-            kv_connector.bind_connector_metadata(
+-                scheduler_output.kv_connector_metadata)
+-
+-            # Background KV cache transfers happen here.
+-            # These transfers are designed to be async and the requests
+-            # involved may be disjoint from the running requests.
+-            # Do this here to save a collective_rpc.
+-            kv_connector.start_load_kv(get_forward_context())
++        # Skip if no metadata (e.g., for IO-to-Compute partial recompute tasks)
++        if not has_kv_transfer_group():
++            return
++        if scheduler_output.kv_connector_metadata is None:
++            return
++
++        kv_connector = get_kv_transfer_group()
++        assert isinstance(kv_connector, KVConnectorBase)
++        kv_connector.bind_connector_metadata(
++            scheduler_output.kv_connector_metadata)
++
++        # Background KV cache transfers happen here.
++        # These transfers are designed to be async and the requests
++        # involved may be disjoint from the running requests.
++        # Do this here to save a collective_rpc.
++        kv_connector.start_load_kv(get_forward_context())
+ 
+     @staticmethod
+     def ensure_kv_transfer_shutdown() -> None:
+@@ -68,6 +72,10 @@ class KVConnectorModelRunnerMixin:
+     @staticmethod
+     def kv_connector_no_forward(scheduler_output: "SchedulerOutput",
+                                 vllm_config: VllmConfig) -> ModelRunnerOutput:
++        # Skip if no metadata (e.g., for IO-to-Compute partial recompute tasks)
++        if scheduler_output.kv_connector_metadata is None:
++            return EMPTY_MODEL_RUNNER_OUTPUT
++
+         # KV send/recv even if no work to do.
+         with set_forward_context(
+                 None, vllm_config
+@@ -87,8 +95,15 @@ class KVConnectorModelRunnerMixin:
+     def maybe_get_kv_connector_output(
+         scheduler_output: "SchedulerOutput"
+     ) -> AbstractContextManager[Optional[KVConnectorOutput]]:
++        # Skip connector processing if no kv_transfer_group or no metadata
++        # (e.g., for IO-to-Compute partial recompute tasks that don't need
++        # to interact with the KV connector)
++        if not has_kv_transfer_group():
++            return nullcontext()
++        if scheduler_output.kv_connector_metadata is None:
++            return nullcontext()
+         return KVConnectorModelRunnerMixin._get_kv_connector_output(
+-            scheduler_output) if has_kv_transfer_group() else nullcontext()
++            scheduler_output)
+ 
+     # This context manager must be used within an active forward context.
+     # It encapsulates the entire KV connector lifecycle within execute_model

@@ -1,0 +1,9 @@
+# Created by setup/install.sh
+/.venv/
+/src/vllm/
+/src/lmcache/
+
+__pycache__/
+*.egg-info/
+*.pyc
+*.perfetto-trace

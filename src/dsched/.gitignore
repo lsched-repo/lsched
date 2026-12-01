@@ -1,0 +1,4 @@
+*.perfetto-trace
+cases/*
+cases_extended/*
+*.egg-info
